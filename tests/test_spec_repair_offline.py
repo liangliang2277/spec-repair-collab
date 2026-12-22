@@ -10,7 +10,7 @@ from opencollab import OpenCollab
 from opencollab.adapters.llm.types import LLMResponse, Usage
 
 from spec_repair_collab.benchmarks import evaluate_workspace, load_benchmarks, materialize_workspace
-from workflows.spec_repair import spec_repair
+from workflows.spec_repair import _ReadOnlyPythonProbe, snapshot_workspace_sha256, spec_repair
 
 BENCHMARKS_DIR = Path(__file__).resolve().parent.parent / "benchmarks"
 
@@ -241,3 +241,45 @@ async def test_spec_repair_end_to_end_offline(tmp_path):
     scores = evaluate_workspace(task, ws)
     assert scores["visible"]["ok"] is True
     assert scores["heldout"]["ok"] is True
+    assert out["readonly_integrity_ok"] is True
+    assert len(out["readonly_hash_checks"]) >= 3
+
+
+async def test_python_probe_blocks_mutation_and_isolates_live_workspace(tmp_path):
+    tasks = {t.task_id: t for t in load_benchmarks(BENCHMARKS_DIR)}
+    task = tasks["01_interval_scheduler"]
+    ws = materialize_workspace(task, tmp_path / "repo")
+    before_digest = snapshot_workspace_sha256(ws)
+
+    probe = _ReadOnlyPythonProbe(headless=False)
+    outputs: list[str] = []
+
+    async def probe_flow(ctx, _args):
+        # 1. Legitimate read-only import & probe succeeds
+        ok_out = await ctx.execute_verification(
+            probe,
+            {"code": "import scheduler; print('PROBE_RES:', scheduler.merge_intervals([(1, 3), (2, 4)]))"},
+        )
+        outputs.append(ok_out)
+        # 2. Attempted write via pathlib / indirect open is blocked by PEP 578 audit hook + ephemeral copy
+        bad_out = await ctx.execute_verification(
+            probe,
+            {
+                "code": (
+                    "from pathlib import Path\n"
+                    "Path('scheduler.py').write_text('CORRUPTED')\n"
+                    "Path('new_evil.txt').write_text('EVIL')\n"
+                )
+            },
+        )
+        outputs.append(bad_out)
+        return outputs
+
+    oc = OpenCollab(ws, model="mock-offline")
+    res = await oc.workflow(probe_flow, trace=False)
+    assert res.ok, res.reason
+    assert "PROBE_RES: [(1, 4)]" in outputs[0]
+    assert "PermissionError" in outputs[1]
+    # Live workspace digest is 100% unchanged!
+    assert snapshot_workspace_sha256(ws) == before_digest
+    assert not (ws / "new_evil.txt").exists()

@@ -40,6 +40,8 @@ Measured with `max_repair_rounds=3`, `stagnant_round_limit=2`, single pytest com
 
 ### 3.2 Live `deepseek-chat` Multi-Round Repair Benchmark (`scripts/live_weave_before_after.py`, 3 Repeats Each)
 
+The before variant is a subclass that recreates the old `verify` and `improved` methods while running on the patched checkout. Both variants share the patched command execution path. A one-file-write-per-session wrapper forces incremental repair. This tests the progress logic under controlled conditions, rather than comparing two independent source checkouts.
+
 Evaluated on a 4-module buggy Python package (`ops/op_a.py`..`op_d.py`) verified by a single command `python -m pytest tests/test_ops.py -q`, under a 1-file-patch-per-session incremental repair constraint (`max_repair_rounds=3`, `stagnant_round_limit=2`):
 
 | Variant | Repeats | `delivery_ok` Rate | Avg Repair Rounds | `observable_progress` Trajectory | Avg Latency (s) | Avg Tokens |

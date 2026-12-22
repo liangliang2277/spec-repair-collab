@@ -1,0 +1,211 @@
+diff --git a/orderbook/book.py b/orderbook/book.py
+index 66e3017..7c8f776 100755
+--- a/orderbook/book.py
++++ b/orderbook/book.py
+@@ -6,63 +6,116 @@ from .models import Order, Trade
+ 
+ 
+ class OrderBook:
++    """A limit order book with price-time priority, self-trade prevention and
++    GTC / IOC / FOK time-in-force semantics (see SPEC.md)."""
++
+     def __init__(self) -> None:
+         self.bids: list[Order] = []
+         self.asks: list[Order] = []
+         self._seen_ids: set[str] = set()
+         self._seq = 0
+ 
++    # ------------------------------------------------------------------ helpers
++    def _priority(self, book: list[Order]) -> list[Order]:
++        """Return ``book`` in strict price-time priority order.
++
++        Asks match lowest price first, bids match highest price first; ties are
++        always broken by earliest arrival (``seq``), never by list position.
++        """
++        if book is self.asks:
++            return sorted(book, key=lambda o: (o.price_ticks, o.seq))
++        return sorted(book, key=lambda o: (-o.price_ticks, o.seq))
++
++    @staticmethod
++    def _crosses(taker: Order, maker: Order) -> bool:
++        """True when ``taker`` is willing to trade at ``maker``'s price."""
++        if taker.side == "BUY":
++            return maker.price_ticks <= taker.price_ticks
++        return maker.price_ticks >= taker.price_ticks
++
++    def _fillable_qty(self, taker: Order, resting: list[Order]) -> int:
++        """Side-effect-free probe: quantity ``taker`` could fill right now.
++
++        Same-account resting orders are excluded because they can never trade
++        with ``taker`` (SPEC §3) and must not be cancelled by a probe (SPEC §4).
++        """
++        return sum(
++            maker.qty
++            for maker in self._priority(resting)
++            if maker.account_id != taker.account_id and self._crosses(taker, maker)
++        )
++
++    def _match(self, taker: Order, resting: list[Order], remaining: int) -> tuple[list[Trade], int]:
++        """Match ``taker`` against ``resting`` in price-time priority order.
++
++        Returns the trades produced and the unfilled remainder of ``taker``.
++        ``taker`` itself is never mutated.
++        """
++        trades: list[Trade] = []
++        while remaining > 0:
++            maker = next(
++                (m for m in self._priority(resting) if self._crosses(taker, m)), None
++            )
++            if maker is None:
++                break
++            if maker.account_id == taker.account_id:
++                # Self-trade prevention: cancel the resting order, keep matching.
++                resting.remove(maker)
++                continue
++            fill = min(remaining, maker.qty)
++            trades.append(
++                Trade(
++                    maker_order_id=maker.order_id,
++                    taker_order_id=taker.order_id,
++                    price_ticks=maker.price_ticks,  # trades execute at the maker's price
++                    qty=fill,
++                )
++            )
++            remaining -= fill
++            maker.qty -= fill
++            if maker.qty <= 0:
++                resting.remove(maker)
++        return trades, remaining
++
++    # ------------------------------------------------------------------- public
+     def submit(self, order: Order) -> list[Trade]:
++        """Submit ``order``, returning the trades it generated.
++
++        Validation and duplicate-id checks happen before any state mutation, so
++        a rejected order leaves the book, the sequence counter and the seen-id
++        set untouched. The caller's ``Order`` object is never mutated.
++        """
++        order.validate()
++        if order.order_id in self._seen_ids:
++            raise ValueError(f"duplicate order_id {order.order_id!r}")
++
+         self._seq += 1
+-        order.seq = self._seq
++        seq = self._seq
+         self._seen_ids.add(order.order_id)
+-        trades: list[Trade] = []
+ 
+-        if order.side == "BUY":
+-            self.asks.sort(key=lambda o: o.price_ticks)
+-            while order.qty > 0 and self.asks and self.asks[0].price_ticks <= order.price_ticks:
+-                maker = self.asks[0]
+-                fill = min(order.qty, maker.qty)
+-                trades.append(
+-                    Trade(
+-                        maker_order_id=maker.order_id,
+-                        taker_order_id=order.order_id,
+-                        price_ticks=order.price_ticks,
+-                        qty=fill,
+-                    )
+-                )
+-                order.qty -= fill
+-                maker.qty -= fill
+-                if maker.qty == 0:
+-                    self.asks.pop(0)
+-            if order.qty > 0 and order.time_in_force == "GTC":
+-                self.bids.append(order)
+-        else:
+-            self.bids.sort(key=lambda o: -o.price_ticks)
+-            while order.qty > 0 and self.bids and self.bids[0].price_ticks >= order.price_ticks:
+-                maker = self.bids[0]
+-                fill = min(order.qty, maker.qty)
+-                trades.append(
+-                    Trade(
+-                        maker_order_id=maker.order_id,
+-                        taker_order_id=order.order_id,
+-                        price_ticks=order.price_ticks,
+-                        qty=fill,
+-                    )
+-                )
+-                order.qty -= fill
+-                maker.qty -= fill
+-                if maker.qty == 0:
+-                    self.bids.pop(0)
+-            if order.qty > 0 and order.time_in_force == "GTC":
+-                self.asks.append(order)
++        resting = self.asks if order.side == "BUY" else self.bids
++
++        if order.time_in_force == "FOK":
++            # All-or-nothing: probe first, abort with zero side effects.
++            if self._fillable_qty(order, resting) < order.qty:
++                return []
++
++        trades, remaining = self._match(order, resting, order.qty)
++
++        if remaining > 0 and order.time_in_force == "GTC":
++            # GTC remainder rests at the taker's own limit price, behind all
++            # existing orders (fresh, strictly increasing seq).
++            book = self.bids if order.side == "BUY" else self.asks
++            book.append(order.copy(seq=seq))
++        # IOC and FOK remainders are cancelled (never rest).
+ 
+         return trades
+ 
+     def cancel_order(self, order_id: str) -> bool:
++        """Remove an active resting order; ``False`` if unknown/filled/cancelled."""
+         for book in (self.bids, self.asks):
+-            for idx, o in enumerate(book):
+-                if o.order_id == order_id:
++            for idx, resting in enumerate(book):
++                if resting.order_id == order_id:
+                     book.pop(idx)
+                     return True
+         return False
+diff --git a/orderbook/models.py b/orderbook/models.py
+index c50afb6..b303f8d 100755
+--- a/orderbook/models.py
++++ b/orderbook/models.py
+@@ -2,7 +2,15 @@
+ 
+ from __future__ import annotations
+ 
+-from dataclasses import dataclass
++from dataclasses import dataclass, replace
++
++VALID_SIDES = frozenset({"BUY", "SELL"})
++VALID_TIME_IN_FORCE = frozenset({"GTC", "IOC", "FOK"})
++
++
++def _is_positive_int(value: object) -> bool:
++    """True for real ints > 0 (``bool`` is an ``int`` subclass and is rejected)."""
++    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+ 
+ 
+ @dataclass
+@@ -15,6 +23,26 @@ class Order:
+     time_in_force: str = "GTC"
+     seq: int = 0
+ 
++    def validate(self) -> None:
++        """Raise ``ValueError`` if this order violates SPEC §1."""
++        if self.side not in VALID_SIDES:
++            raise ValueError(f"invalid side {self.side!r}: expected 'BUY' or 'SELL'")
++        if not _is_positive_int(self.price_ticks):
++            raise ValueError(
++                f"invalid price_ticks {self.price_ticks!r}: expected an int > 0"
++            )
++        if not _is_positive_int(self.qty):
++            raise ValueError(f"invalid qty {self.qty!r}: expected an int > 0")
++        if self.time_in_force not in VALID_TIME_IN_FORCE:
++            raise ValueError(
++                f"invalid time_in_force {self.time_in_force!r}: "
++                "expected 'GTC', 'IOC' or 'FOK'"
++            )
++
++    def copy(self, **changes: object) -> "Order":
++        """Return a shallow copy, optionally overriding fields."""
++        return replace(self, **changes)
++
+ 
+ @dataclass(frozen=True)
+ class Trade:

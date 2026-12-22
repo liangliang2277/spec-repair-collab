@@ -1,0 +1,120 @@
+{
+  "preset": "v1",
+  "config_effective": {
+    "diagnoser_share": 0.25,
+    "coder_share": 0.65,
+    "reviewer_share": 0.25,
+    "direct_doc_read": true,
+    "enable_probe": false
+  },
+  "delivery_ok": true,
+  "verifier_ok": true,
+  "review_verdict": null,
+  "repair_rounds": 0,
+  "tokens_spent": 149397,
+  "elapsed_seconds": 43.047,
+  "roles_participated": [
+    "coder",
+    "diagnoser",
+    "reviewer"
+  ],
+  "readonly_integrity_ok": true,
+  "readonly_hash_checks": [
+    {
+      "phase": "diagnoser",
+      "sha256_before": "8d575935ea2d64c2892e501776f838edb49c5d94cb5acb6529dc47d15db7a6b8",
+      "sha256_after": "8d575935ea2d64c2892e501776f838edb49c5d94cb5acb6529dc47d15db7a6b8",
+      "unchanged": true
+    },
+    {
+      "phase": "reviewer",
+      "sha256_before": "b7e6b3bfbdb4fbaa61588fce975dd6c1c5181523552158aa8a7966ccc92146c8",
+      "sha256_after": "b7e6b3bfbdb4fbaa61588fce975dd6c1c5181523552158aa8a7966ccc92146c8",
+      "unchanged": true
+    }
+  ],
+  "adherent": true,
+  "diagnosis": {
+    "root_causes": [
+      "Maker pricing violated: in `orderbook/book.py::submit`, both the BUY branch (line 30) and the SELL branch (line 49) build `Trade(price_ticks=order.price_ticks, ...)`, i.e. the incoming taker's limit price, instead of the resting maker's `maker.price_ticks` (SPEC §2). This is the direct cause of the visible failure (105 instead of 100).",
+      "No order validation at all: `submit` never checks `side in {\"BUY\",\"SELL\"}`, `price_ticks > 0` (int), `qty > 0` (int), `time_in_force in {\"GTC\",\"IOC\",\"FOK\"}` (SPEC §1). Worse, the `else` branch treats ANY non-\"BUY\" side as a SELL, so an invalid side silently enters the ask book.",
+      "Duplicate `order_id` is never rejected: `self._seen_ids.add(order.order_id)` is called unconditionally and the set is never consulted, so SPEC §1's `ValueError` on duplicate ids is never raised. Also `_seen_ids` is populated before validation/matching, so a rejected order would still poison the id set.",
+      "Self-trade prevention (`cancel_resting`) is entirely unimplemented: the matching loops never compare `maker.account_id == order.account_id`. Same-account resting orders currently trade against the incoming order instead of being cancelled and skipped (SPEC §3).",
+      "FOK is not implemented: `time_in_force` is only consulted as `== \"GTC\"` when deciding whether to rest the remainder. An FOK order therefore partially fills and then silently disappears, violating the all-or-nothing atomicity requirement (SPEC §4).",
+      "FOK atomicity requires a pre-check pass: the fillable quantity must be computed against eligible resting orders (excluding same-account orders, which must NOT be cancelled if the FOK aborts) before any mutation; if insufficient, zero trades and a byte-identical book (SPEC §4).",
+      "IOC is only half-implemented: the remainder is correctly not rested (because the rest condition is `== \"GTC\"`), but there is no explicit cancel/cleanup path and no distinction from FOK; the semantics must be made explicit rather than accidental.",
+      "Price-time priority is not enforced: the book is re-sorted on every submit with `key=lambda o: o.price_ticks` (asks) and `key=lambda o: -o.price_ticks` (bids) only. Python's sort is stable, so FIFO happens to hold only while the list order is untouched, but `seq` is assigned and never used as a tiebreaker, and the sort is a fragile substitute for a real priority key. Priority must be `(price, seq)` for asks and `(-price, seq)` for bids (SPEC §2).",
+      "`cancel_order` returns `True` for any order found in either list, but there is no notion of an order being inactive/filled/cancelled, and no removal of the id from `_seen_ids`; SPEC §5 requires `False` for unknown/already-filled/already-cancelled orders. Partially filled makers that were popped are fine, but a fully-filled order that was never popped (e.g. a resting order fully consumed) or an order cancelled twice must be handled deterministically.",
+      "`cancel_order` scans both books linearly and pops by index while iterating `enumerate` — correct here only because it returns immediately; it also cannot distinguish a bid from an ask with the same id (ids are globally unique, so this is latent rather than active).",
+      "`submit` mutates the caller's `Order` object in place (`order.qty -= fill`, `order.seq = ...`), so a partially filled IOC/FOK order is left with a mutated `qty` and the caller's object no longer reflects the submitted quantity; this leaks internal state and can corrupt re-submission or assertions on the original order.",
+      "No `ValueError` is raised for a non-int `price_ticks`/`qty` (e.g. `bool` or `float`), and `qty`/`price_ticks` of `0` or negative are accepted, allowing zero-quantity trades and infinite/empty loops."
+    ],
+    "target_files": [
+      "orderbook/book.py",
+      "orderbook/models.py"
+    ],
+    "repair_plan": [
+      "In `orderbook/models.py`, add a `validate()` (or module-level `validate_order`) helper on `Order` that raises `ValueError` unless: `side in {\"BUY\", \"SELL\"}`; `isinstance(price_ticks, int) and not isinstance(price_ticks, bool) and price_ticks > 0`; same for `qty > 0`; `time_in_force in {\"GTC\", \"IOC\", \"FOK\"}`; `order_id` and `account_id` are non-empty strings. Keep the dataclass field order/defaults unchanged so existing callers and tests keep working.",
+      "In `orderbook/book.py::submit`, call validation FIRST, before touching `_seq`, `_seen_ids`, or either book, so an invalid order leaves the book 100% unchanged.",
+      "Then check `if order.order_id in self._seen_ids: raise ValueError(...)`; only after validation and the duplicate check succeed, assign `order.seq = self._seq + 1`, increment `_seq`, and add the id to `_seen_ids`.",
+      "Replace the ad-hoc `sort` calls with an explicit priority key: asks sorted by `(o.price_ticks, o.seq)`, bids sorted by `(-o.price_ticks, o.seq)`. Use `seq` as the FIFO tiebreaker (SPEC §2) rather than relying on sort stability.",
+      "Fix maker pricing in BOTH branches: `Trade(..., price_ticks=maker.price_ticks, ...)`. Never use `order.price_ticks` for the trade price.",
+      "Implement self-trade prevention inside the matching loop: when `maker.account_id == order.account_id`, do NOT trade — remove that resting order from the book (cancel it) and `continue` to the next eligible resting order, without consuming any of the incoming order's qty (SPEC §3).",
+      "Implement FOK as a two-phase operation: (a) a read-only pre-check that walks the opposite book in priority order, skipping same-account orders WITHOUT cancelling them, and sums `min(remaining, maker.qty)` over crossing makers; if the total is `< order.qty`, return `[]` immediately with the book completely untouched (no cancels, no seq bump beyond what validation requires, no id registration side effects beyond the duplicate check); (b) only if fully fillable, run the normal matching loop (which may then cancel same-account resting orders as it crosses them).",
+      "Implement IOC explicitly: run the matching loop, then discard any unfilled remainder (do not rest it). Make the rest condition `if order.qty > 0 and order.time_in_force == \"GTC\": append to the correct side` — and make sure the correct side is chosen by `order.side`, not by the `else` branch.",
+      "Do not mutate the caller's `Order` in place for qty accounting: track a local `remaining = order.qty` and only write back the final resting remainder (or leave the object untouched for IOC/FOK). At minimum, ensure a fully filled or cancelled order is not left resting anywhere and that `order.qty` is not silently corrupted mid-loop.",
+      "Harden `cancel_order`: return `False` for unknown ids, and ensure an order that has been fully filled or already cancelled is no longer present in either book so a second call returns `False`. Remove the id from any active-tracking structure (or keep `_seen_ids` for duplicate detection only, and add a separate `_active` set) so cancellation state is explicit and idempotent.",
+      "Add a `_remove(order_id)` helper used by both `cancel_order` and self-trade prevention so removal logic is single-sourced and always keeps `bids`/`asks` and the active set consistent.",
+      "Re-run `pytest tests/test_visible.py` and add/execute ad-hoc checks for: maker pricing on both sides, FIFO tie-break at equal price, multi-level sweeps, self-trade cancel-and-continue, FOK abort leaving the book unchanged, IOC remainder not resting, duplicate id `ValueError`, and invalid field `ValueError`."
+    ],
+    "edge_cases": [
+      "Trade price must equal the resting maker's `price_ticks` for BOTH sides: a BUY taker crossing a 100 ask at limit 105 fills at 100; a SELL taker crossing a 105 bid at limit 100 fills at 105.",
+      "Price-time priority: at equal price, the earliest-arriving (lowest `seq`) resting order fills first; a later order at a better price still jumps ahead of an earlier order at a worse price.",
+      "Multi-level sweep: one incoming order may generate several trades against several makers at several different prices, each trade priced at its own maker's price, in strict priority order.",
+      "Partial fill of a resting maker leaves the maker on the book with reduced `qty` and its ORIGINAL `seq` (priority must not be refreshed by a partial fill).",
+      "A fully filled maker must be removed from the book exactly once; no zero-qty orders may ever remain resting.",
+      "Self-trade prevention: same-account resting order is cancelled (removed) and matching CONTINUES against the next eligible resting order; no trade is emitted for the cancelled pair; the incoming order's qty is NOT reduced by the cancelled resting order's qty.",
+      "Self-trade prevention must apply at every price level crossed, not just the top of book, and must not stop the loop.",
+      "FOK abort must be perfectly atomic: zero trades, zero cancellations (including same-account resting orders that would have been cancelled had the FOK proceeded), unchanged `qty` on all resting orders, unchanged book membership and ordering, and no observable side effects.",
+      "FOK that is exactly fillable (fillable == qty) must succeed and fill completely; FOK with fillable > qty must fill exactly qty and leave the remainder of the last maker resting.",
+      "FOK eligibility excludes same-account resting orders from the fillable total (they cannot contribute liquidity), but those orders must survive an aborted FOK.",
+      "IOC: fills what it can, remainder is cancelled and never rests; an IOC that fills nothing emits zero trades and leaves the book unchanged.",
+      "GTC: unfilled remainder rests on the correct side (BUY remainder -> bids, SELL remainder -> asks) with the correct `seq`.",
+      "A GTC order that is fully filled must NOT rest on the book.",
+      "Duplicate `order_id` raises `ValueError` even if the original order was fully filled or cancelled (ids are permanently consumed).",
+      "Validation errors (`bad side`, `price_ticks <= 0`, `qty <= 0`, non-int/bool price or qty, unknown `time_in_force`) raise `ValueError` and leave the book completely unchanged.",
+      "`cancel_order` returns `True` exactly once for an active resting order, then `False` on a repeat call; returns `False` for unknown ids and for ids that were fully filled.",
+      "Cancelling a partially filled resting order removes it entirely and returns `True`.",
+      "An empty book must not raise on submit/cancel; a non-crossing order simply rests (GTC) or is dropped (IOC/FOK).",
+      "An incoming order whose price does not cross the best opposite price must not match anything (strict `<`/`>` comparisons on the crossing condition).",
+      "`Trade` is frozen, so trade records must be constructed with final values; `maker_order_id` is the resting order and `taker_order_id` is the incoming order."
+    ]
+  },
+  "review": null,
+  "rounds_history": [],
+  "role_telemetry": [
+    {
+      "role": "diagnoser",
+      "elapsed_s": 14.543,
+      "tokens": 19467,
+      "captured": true,
+      "workspace_unchanged": true
+    },
+    {
+      "role": "coder",
+      "elapsed_s": 20.692,
+      "tokens": 116253,
+      "hard_budget_tokens": 130346,
+      "steps": 11,
+      "status": "stopped",
+      "reason": "budget exhausted before model call: conservative input reservation requires 19564 of 14093 remaining tokens, leaving no output headroom"
+    },
+    {
+      "role": "reviewer",
+      "elapsed_s": 6.458,
+      "tokens": 13677,
+      "verdict": null,
+      "workspace_unchanged": true
+    }
+  ]
+}

@@ -1,0 +1,162 @@
+diff --git a/cfgloader/interpolate.py b/cfgloader/interpolate.py
+index 450b34f..2190012 100755
+--- a/cfgloader/interpolate.py
++++ b/cfgloader/interpolate.py
+@@ -18,14 +18,33 @@ _REF_RE = re.compile(r"\$\{([^}]+)\}")
+ 
+ 
+ def interpolate_config(root: dict[str, Any], env: dict[str, str] | None = None) -> dict[str, Any]:
++    """Interpolate ``${...}`` references throughout ``root``.
++
++    Supported forms:
++
++    * ``${path.to.key}`` -- dot-separated lookup in the merged root config.
++    * ``${ENV:VAR_NAME}`` / ``${ENV:VAR_NAME:-default}`` -- lookup in ``env``;
++      the default applies only when ``VAR_NAME`` is absent from ``env``.
++    * ``$${literal}`` -- escape: renders the literal ``${literal}``.
++
++    A string that is exactly one reference keeps the native type of the
++    resolved value; references embedded in a larger string are stringified.
++    References are resolved transitively and cycles raise
++    :class:`ConfigCycleError`.
++    """
+     env_map = env or {}
++    visiting: list[str] = []
+ 
+     def _lookup(expr: str) -> Any:
+         if expr.startswith("ENV:"):
+-            var = expr[4:]
+-            if var not in env_map:
+-                raise ConfigError(f"Missing env var {var}")
+-            return env_map[var]
++            body = expr[4:]
++            var, sep, default = body.partition(":-")
++            if var in env_map:
++                return env_map[var]
++            if sep:
++                return default
++            raise ConfigError(f"Missing env var {var}")
++
+         cur: Any = root
+         for part in expr.split("."):
+             if not isinstance(cur, dict) or part not in cur:
+@@ -33,11 +52,51 @@ def interpolate_config(root: dict[str, Any], env: dict[str, str] | None = None)
+             cur = cur[part]
+         return cur
+ 
++    def _resolve(expr: str) -> Any:
++        if expr in visiting:
++            raise ConfigCycleError(f"Circular reference: {' -> '.join([*visiting, expr])}")
++        visiting.append(expr)
++        try:
++            value = _lookup(expr)
++            if isinstance(value, str):
++                value = _interpolate_string(value)
++            return value
++        finally:
++            visiting.pop()
++
++    def _interpolate_string(text: str) -> Any:
++        # Whole-value reference: preserve the native type of the resolved value.
++        whole = _REF_RE.fullmatch(text)
++        if whole is not None:
++            return _resolve(whole.group(1))
++
++        out: list[str] = []
++        i = 0
++        n = len(text)
++        while i < n:
++            if text.startswith("$${", i):
++                # Escape: consume exactly one '$' and emit the literal '${'.
++                out.append("${")
++                i += 3
++                continue
++            match = _REF_RE.match(text, i)
++            if match is not None:
++                out.append(str(_resolve(match.group(1))))
++                i = match.end()
++                continue
++            out.append(text[i])
++            i += 1
++        return "".join(out)
++
+     def _walk(val: Any) -> Any:
+         if isinstance(val, dict):
+             return {k: _walk(v) for k, v in val.items()}
++        if isinstance(val, list):
++            return [_walk(v) for v in val]
++        if isinstance(val, tuple):
++            return tuple(_walk(v) for v in val)
+         if isinstance(val, str):
+-            return _REF_RE.sub(lambda m: str(_lookup(m.group(1))), val)
++            return _interpolate_string(val)
+         return val
+ 
+     return _walk(root)
+diff --git a/cfgloader/loader.py b/cfgloader/loader.py
+index d03de50..0f6ed65 100755
+--- a/cfgloader/loader.py
++++ b/cfgloader/loader.py
+@@ -12,7 +12,17 @@ def load_config(
+     layers: list[dict[str, Any]],
+     env: dict[str, str] | None = None,
+ ) -> dict[str, Any]:
++    """Merge ``layers`` left-to-right, then interpolate the merged result.
++
++    Raises ``ValueError`` if ``layers`` is empty.  Interpolation runs once on
++    the fully merged root so references may point at keys from any layer.
++    """
++    if not layers:
++        raise ValueError("load_config requires at least one layer")
++
+     merged: dict[str, Any] = {}
+     for layer in layers:
++        if not isinstance(layer, dict):
++            raise TypeError(f"Config layer must be a dict, got {type(layer).__name__}")
+         merged = deep_merge(merged, layer)
+     return interpolate_config(merged, env=env)
+diff --git a/cfgloader/merge.py b/cfgloader/merge.py
+index c05e2d7..9b13fe7 100755
+--- a/cfgloader/merge.py
++++ b/cfgloader/merge.py
+@@ -4,8 +4,38 @@ from __future__ import annotations
+ 
+ from typing import Any
+ 
++#: Sentinel value: an ``override`` entry mapped to this string removes the key.
++DELETE = "__DELETE__"
++
++
++def _copy(value: Any) -> Any:
++    """Recursively copy ``value`` so no nested container is shared."""
++    if isinstance(value, dict):
++        return {k: _copy(v) for k, v in value.items()}
++    if isinstance(value, list):
++        return [_copy(v) for v in value]
++    if isinstance(value, tuple):
++        return tuple(_copy(v) for v in value)
++    return value
++
+ 
+ def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+-    merged = dict(base)
+-    merged.update(override)
++    """Recursively merge ``override`` onto ``base``.
++
++    Nested dicts are merged key by key; lists and scalars in ``override``
++    replace the value in ``base``.  Neither input is mutated and the result
++    never shares nested containers with either input.  A key mapped to
++    ``"__DELETE__"`` in ``override`` is omitted from the result.
++    """
++    merged: dict[str, Any] = {k: _copy(v) for k, v in base.items()}
++
++    for key, value in override.items():
++        if value == DELETE:
++            merged.pop(key, None)
++            continue
++        if isinstance(value, dict) and isinstance(merged.get(key), dict):
++            merged[key] = deep_merge(merged[key], value)
++        else:
++            merged[key] = _copy(value)
++
+     return merged

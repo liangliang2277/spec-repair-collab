@@ -1,0 +1,158 @@
+diff --git a/cfgloader/interpolate.py b/cfgloader/interpolate.py
+index 450b34f..c562efb 100755
+--- a/cfgloader/interpolate.py
++++ b/cfgloader/interpolate.py
+@@ -14,18 +14,34 @@ class ConfigCycleError(ConfigError):
+     pass
+ 
+ 
+-_REF_RE = re.compile(r"\$\{([^}]+)\}")
++#: Matches an escaped reference (``$${...}``) or a real one (``${...}``).
++#: The escaped form is tried first so ``$${literal}`` is never interpolated.
++_REF_RE = re.compile(r"\$\$(\{[^{}]*\})|\$\{([^{}]*)\}")
++
++#: A string that is exactly one (non-escaped) reference, e.g. ``"${db.port}"``.
++_WHOLE_REF_RE = re.compile(r"\$\{([^{}]*)\}")
++
++#: Placeholder used to protect escaped ``$${...}`` sequences during resolution.
++_ESCAPE_SENTINEL = "\x00cfgloader-escaped-ref\x00"
+ 
+ 
+ def interpolate_config(root: dict[str, Any], env: dict[str, str] | None = None) -> dict[str, Any]:
++    """Interpolate every string in ``root`` (recursing into dicts and lists)."""
+     env_map = env or {}
++    #: Reference expressions currently being resolved, used for cycle detection.
++    resolving: list[str] = []
+ 
+     def _lookup(expr: str) -> Any:
++        """Resolve a single reference expression to its raw (uninterpolated) value."""
+         if expr.startswith("ENV:"):
+-            var = expr[4:]
+-            if var not in env_map:
+-                raise ConfigError(f"Missing env var {var}")
+-            return env_map[var]
++            spec = expr[4:]
++            name, sep, default = spec.partition(":-")
++            if name in env_map:
++                return env_map[name]
++            if sep:
++                return default
++            raise ConfigError(f"Missing env var {name}")
++
+         cur: Any = root
+         for part in expr.split("."):
+             if not isinstance(cur, dict) or part not in cur:
+@@ -33,11 +49,51 @@ def interpolate_config(root: dict[str, Any], env: dict[str, str] | None = None)
+             cur = cur[part]
+         return cur
+ 
++    def _resolve(expr: str) -> Any:
++        """Resolve ``expr`` transitively, guarding against reference cycles."""
++        if expr in resolving:
++            chain = " -> ".join([*resolving, expr])
++            raise ConfigCycleError(f"Circular config reference: {chain}")
++        resolving.append(expr)
++        try:
++            return _walk(_lookup(expr))
++        finally:
++            resolving.pop()
++
++    def _render(expr: str) -> str:
++        """Resolve ``expr`` for embedding inside a larger string."""
++        value = _resolve(expr)
++        if isinstance(value, (dict, list, tuple)):
++            raise ConfigError(
++                f"Cannot embed non-scalar value of {expr!r} in a string"
++            )
++        return str(value)
++
+     def _walk(val: Any) -> Any:
+         if isinstance(val, dict):
+             return {k: _walk(v) for k, v in val.items()}
++        if isinstance(val, list):
++            return [_walk(v) for v in val]
+         if isinstance(val, str):
+-            return _REF_RE.sub(lambda m: str(_lookup(m.group(1))), val)
++            return _interpolate_string(val)
+         return val
+ 
++    def _interpolate_string(text: str) -> Any:
++        if "${" not in text:
++            return text
++
++        whole = _WHOLE_REF_RE.fullmatch(text)
++        if whole is not None:
++            # Whole-value reference: preserve the resolved native type.
++            return _resolve(whole.group(1))
++
++        def _replace(match: re.Match[str]) -> str:
++            escaped, expr = match.group(1), match.group(2)
++            if escaped is not None:
++                return _ESCAPE_SENTINEL + escaped
++            return _render(expr)
++
++        rendered = _REF_RE.sub(_replace, text)
++        return rendered.replace(_ESCAPE_SENTINEL, "$")
++
+     return _walk(root)
+diff --git a/cfgloader/loader.py b/cfgloader/loader.py
+index d03de50..f18edf5 100755
+--- a/cfgloader/loader.py
++++ b/cfgloader/loader.py
+@@ -12,6 +12,10 @@ def load_config(
+     layers: list[dict[str, Any]],
+     env: dict[str, str] | None = None,
+ ) -> dict[str, Any]:
++    """Merge ``layers`` left-to-right, then interpolate the merged result."""
++    if not layers:
++        raise ValueError("load_config() requires at least one config layer")
++
+     merged: dict[str, Any] = {}
+     for layer in layers:
+         merged = deep_merge(merged, layer)
+diff --git a/cfgloader/merge.py b/cfgloader/merge.py
+index c05e2d7..68593e6 100755
+--- a/cfgloader/merge.py
++++ b/cfgloader/merge.py
+@@ -4,8 +4,39 @@ from __future__ import annotations
+ 
+ from typing import Any
+ 
++#: Sentinel value: an override mapping a key to this string deletes the key.
++DELETE = "__DELETE__"
++
++
++def _copy(value: Any) -> Any:
++    """Return a deep copy of ``value`` so merged results never alias inputs."""
++    if isinstance(value, dict):
++        return {k: _copy(v) for k, v in value.items()}
++    if isinstance(value, list):
++        return [_copy(v) for v in value]
++    if isinstance(value, tuple):
++        return tuple(_copy(v) for v in value)
++    return value
++
+ 
+ def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+-    merged = dict(base)
+-    merged.update(override)
++    """Recursively merge ``override`` onto ``base`` without mutating either.
++
++    * nested dicts are merged key by key,
++    * lists and scalars in ``override`` replace the value in ``base``,
++    * a key mapped to ``"__DELETE__"`` in ``override`` is omitted from the
++      result (whether or not it existed in ``base``).
++    """
++    merged: dict[str, Any] = {key: _copy(value) for key, value in base.items()}
++
++    for key, value in override.items():
++        if value == DELETE:
++            merged.pop(key, None)
++            continue
++        existing = merged.get(key)
++        if isinstance(existing, dict) and isinstance(value, dict):
++            merged[key] = deep_merge(existing, value)
++        else:
++            merged[key] = _copy(value)
++
+     return merged

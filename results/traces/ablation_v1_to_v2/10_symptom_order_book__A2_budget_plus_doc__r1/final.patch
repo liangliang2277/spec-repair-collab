@@ -1,0 +1,191 @@
+diff --git a/orderbook/book.py b/orderbook/book.py
+index 66e3017..63c9c95 100755
+--- a/orderbook/book.py
++++ b/orderbook/book.py
+@@ -4,6 +4,14 @@ from __future__ import annotations
+ 
+ from .models import Order, Trade
+ 
++VALID_SIDES = ("BUY", "SELL")
++VALID_TIME_IN_FORCE = ("GTC", "IOC", "FOK")
++
++
++def _is_positive_int(value: object) -> bool:
++    """True for strictly positive ints (``bool`` is rejected on purpose)."""
++    return isinstance(value, int) and not isinstance(value, bool) and value > 0
++
+ 
+ class OrderBook:
+     def __init__(self) -> None:
+@@ -12,57 +20,127 @@ class OrderBook:
+         self._seen_ids: set[str] = set()
+         self._seq = 0
+ 
++    # ------------------------------------------------------------------
++    # Validation (SPEC §1)
++    # ------------------------------------------------------------------
++    def _validate(self, order: Order) -> None:
++        """Raise ``ValueError`` if ``order`` violates SPEC §1.
++
++        Performed before any state change so a rejected order consumes no
++        sequence number and never reserves its ``order_id``.
++        """
++        if order.side not in VALID_SIDES:
++            raise ValueError(f"invalid side: {order.side!r}")
++        if not _is_positive_int(order.price_ticks):
++            raise ValueError(f"price_ticks must be a positive int: {order.price_ticks!r}")
++        if not _is_positive_int(order.qty):
++            raise ValueError(f"qty must be a positive int: {order.qty!r}")
++        if order.time_in_force not in VALID_TIME_IN_FORCE:
++            raise ValueError(f"invalid time_in_force: {order.time_in_force!r}")
++        if order.order_id in self._seen_ids:
++            raise ValueError(f"duplicate order_id: {order.order_id!r}")
++
++    # ------------------------------------------------------------------
++    # Book helpers
++    # ------------------------------------------------------------------
++    def _resting_side(self, side: str) -> list[Order]:
++        """The book holding orders that an incoming ``side`` order matches."""
++        return self.asks if side == "BUY" else self.bids
++
++    def _resting_book(self, side: str) -> list[Order]:
++        """The book an unfilled remainder of ``side`` rests on."""
++        return self.bids if side == "BUY" else self.asks
++
++    @staticmethod
++    def _sort_key(side: str):
++        """Price-time priority: best price first, ties broken by arrival seq."""
++        if side == "BUY":
++            return lambda o: (o.price_ticks, o.seq)
++        return lambda o: (-o.price_ticks, o.seq)
++
++    def _crosses(self, side: str, maker: Order, limit_price: int) -> bool:
++        if side == "BUY":
++            return maker.price_ticks <= limit_price
++        return maker.price_ticks >= limit_price
++
++    def _fillable_qty(self, order: Order) -> int:
++        """Quantity ``order`` could fill right now, without mutating anything.
++
++        Same-account resting orders are skipped (they cannot trade with the
++        taker) but are *not* cancelled: this is a pure feasibility probe.
++        """
++        remaining = order.qty
++        fillable = 0
++        for maker in sorted(self._resting_side(order.side), key=self._sort_key(order.side)):
++            if remaining <= 0 or not self._crosses(order.side, maker, order.price_ticks):
++                break
++            if maker.account_id == order.account_id:
++                continue
++            fill = min(remaining, maker.qty)
++            fillable += fill
++            remaining -= fill
++        return fillable
++
++    def cancel_resting(self, order_id: str) -> bool:
++        """Remove a resting order from whichever side holds it (SPEC §3/§5)."""
++        for book in (self.bids, self.asks):
++            for idx, resting in enumerate(book):
++                if resting.order_id == order_id:
++                    book.pop(idx)
++                    return True
++        return False
++
++    def cancel_order(self, order_id: str) -> bool:
++        """``True`` only if an active resting order was removed (SPEC §5)."""
++        return self.cancel_resting(order_id)
++
++    # ------------------------------------------------------------------
++    # Matching
++    # ------------------------------------------------------------------
+     def submit(self, order: Order) -> list[Trade]:
++        self._validate(order)
++
++        # FOK is all-or-nothing: probe feasibility before touching any state.
++        if order.time_in_force == "FOK" and self._fillable_qty(order) < order.qty:
++            return []
++
++        # Accepted: register the id and assign the arrival sequence.
+         self._seq += 1
+         order.seq = self._seq
+         self._seen_ids.add(order.order_id)
++
+         trades: list[Trade] = []
++        remaining = order.qty
++        resting = self._resting_side(order.side)
++        resting.sort(key=self._sort_key(order.side))
+ 
+-        if order.side == "BUY":
+-            self.asks.sort(key=lambda o: o.price_ticks)
+-            while order.qty > 0 and self.asks and self.asks[0].price_ticks <= order.price_ticks:
+-                maker = self.asks[0]
+-                fill = min(order.qty, maker.qty)
+-                trades.append(
+-                    Trade(
+-                        maker_order_id=maker.order_id,
+-                        taker_order_id=order.order_id,
+-                        price_ticks=order.price_ticks,
+-                        qty=fill,
+-                    )
++        while remaining > 0 and resting and self._crosses(order.side, resting[0], order.price_ticks):
++            maker = resting[0]
++            if maker.account_id == order.account_id:
++                # Self-trade prevention: cancel the resting order, no trade,
++                # and keep matching against the next eligible order.
++                self.cancel_resting(maker.order_id)
++                continue
++            fill = min(remaining, maker.qty)
++            trades.append(
++                Trade(
++                    maker_order_id=maker.order_id,
++                    taker_order_id=order.order_id,
++                    price_ticks=maker.price_ticks,  # trades execute at the maker's price
++                    qty=fill,
+                 )
+-                order.qty -= fill
+-                maker.qty -= fill
+-                if maker.qty == 0:
+-                    self.asks.pop(0)
+-            if order.qty > 0 and order.time_in_force == "GTC":
+-                self.bids.append(order)
++            )
++            remaining -= fill
++            maker.qty -= fill
++            if maker.qty == 0:
++                resting.pop(0)
++
++        if remaining > 0 and order.time_in_force == "GTC":
++            order.qty = remaining
++            self._resting_book(order.side).append(order)
++            self._resting_book(order.side).sort(key=self._sort_key(order.side))
+         else:
+-            self.bids.sort(key=lambda o: -o.price_ticks)
+-            while order.qty > 0 and self.bids and self.bids[0].price_ticks >= order.price_ticks:
+-                maker = self.bids[0]
+-                fill = min(order.qty, maker.qty)
+-                trades.append(
+-                    Trade(
+-                        maker_order_id=maker.order_id,
+-                        taker_order_id=order.order_id,
+-                        price_ticks=order.price_ticks,
+-                        qty=fill,
+-                    )
+-                )
+-                order.qty -= fill
+-                maker.qty -= fill
+-                if maker.qty == 0:
+-                    self.bids.pop(0)
+-            if order.qty > 0 and order.time_in_force == "GTC":
+-                self.asks.append(order)
++            # Fully filled, or IOC/FOK remainder is cancelled (never rests).
++            order.qty = remaining
+ 
+         return trades
+-
+-    def cancel_order(self, order_id: str) -> bool:
+-        for book in (self.bids, self.asks):
+-            for idx, o in enumerate(book):
+-                if o.order_id == order_id:
+-                    book.pop(idx)
+-                    return True
+-        return False

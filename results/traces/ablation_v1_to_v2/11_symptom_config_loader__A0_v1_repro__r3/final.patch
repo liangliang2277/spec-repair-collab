@@ -1,0 +1,176 @@
+diff --git a/cfgloader/interpolate.py b/cfgloader/interpolate.py
+index 450b34f..af38aa6 100755
+--- a/cfgloader/interpolate.py
++++ b/cfgloader/interpolate.py
+@@ -2,7 +2,6 @@
+ 
+ from __future__ import annotations
+ 
+-import re
+ from typing import Any
+ 
+ 
+@@ -14,18 +13,31 @@ class ConfigCycleError(ConfigError):
+     pass
+ 
+ 
+-_REF_RE = re.compile(r"\$\{([^}]+)\}")
++def interpolate_config(root: dict[str, Any], env: dict[str, str] | None = None) -> dict[str, Any]:
++    """Interpolate ``${...}`` references throughout ``root``.
+ 
++    Supported forms:
+ 
+-def interpolate_config(root: dict[str, Any], env: dict[str, str] | None = None) -> dict[str, Any]:
++    * ``${path.to.key}`` -- dot-separated lookup in the merged root config;
++    * ``${ENV:VAR}`` / ``${ENV:VAR:-default}`` -- lookup in ``env``;
++    * ``$${literal}`` -- escape rendering the literal text ``${literal}``.
++
++    A string that consists of exactly one reference keeps the native type of
++    the resolved value; references embedded in a larger string are stringified.
++    Resolution is transitive and cycles raise :class:`ConfigCycleError`.
++    """
+     env_map = env or {}
+ 
+     def _lookup(expr: str) -> Any:
+         if expr.startswith("ENV:"):
+-            var = expr[4:]
+-            if var not in env_map:
+-                raise ConfigError(f"Missing env var {var}")
+-            return env_map[var]
++            body = expr[4:]
++            name, sep, default = body.partition(":-")
++            if name in env_map:
++                return env_map[name]
++            if sep:
++                return default
++            raise ConfigError(f"Missing env var {name}")
++
+         cur: Any = root
+         for part in expr.split("."):
+             if not isinstance(cur, dict) or part not in cur:
+@@ -33,11 +45,60 @@ def interpolate_config(root: dict[str, Any], env: dict[str, str] | None = None)
+             cur = cur[part]
+         return cur
+ 
+-    def _walk(val: Any) -> Any:
++    def _resolve(expr: str, stack: tuple[str, ...]) -> Any:
++        if expr in stack:
++            raise ConfigCycleError(f"Circular reference: {' -> '.join((*stack, expr))}")
++        value = _lookup(expr)
++        return _walk(value, (*stack, expr))
++
++    def _interpolate_string(text: str, stack: tuple[str, ...]) -> Any:
++        # Split the text into literal chunks and reference expressions.
++        # ``chunks`` always has exactly one more entry than ``refs``.
++        chunks: list[str] = []
++        refs: list[str] = []
++        buf: list[str] = []
++        i = 0
++        length = len(text)
++        while i < length:
++            if text.startswith("$${", i):
++                buf.append("${")
++                i += 3
++                continue
++            if text.startswith("${", i):
++                end = text.find("}", i + 2)
++                if end != -1:
++                    chunks.append("".join(buf))
++                    buf = []
++                    refs.append(text[i + 2 : end])
++                    i = end + 1
++                    continue
++            buf.append(text[i])
++            i += 1
++        chunks.append("".join(buf))
++
++        if not refs:
++            return chunks[0]
++
++        if len(refs) == 1 and chunks[0] == "" and chunks[1] == "":
++            # The whole string is a single reference: preserve the native type.
++            return _resolve(refs[0], stack)
++
++        out: list[str] = []
++        for index, ref in enumerate(refs):
++            out.append(chunks[index])
++            out.append(str(_resolve(ref, stack)))
++        out.append(chunks[-1])
++        return "".join(out)
++
++    def _walk(val: Any, stack: tuple[str, ...]) -> Any:
+         if isinstance(val, dict):
+-            return {k: _walk(v) for k, v in val.items()}
++            return {k: _walk(v, stack) for k, v in val.items()}
++        if isinstance(val, list):
++            return [_walk(v, stack) for v in val]
++        if isinstance(val, tuple):
++            return tuple(_walk(v, stack) for v in val)
+         if isinstance(val, str):
+-            return _REF_RE.sub(lambda m: str(_lookup(m.group(1))), val)
++            return _interpolate_string(val, stack)
+         return val
+ 
+-    return _walk(root)
++    return _walk(root, ())
+diff --git a/cfgloader/loader.py b/cfgloader/loader.py
+index d03de50..0ce2e0d 100755
+--- a/cfgloader/loader.py
++++ b/cfgloader/loader.py
+@@ -12,6 +12,10 @@ def load_config(
+     layers: list[dict[str, Any]],
+     env: dict[str, str] | None = None,
+ ) -> dict[str, Any]:
++    """Merge ``layers`` left-to-right and interpolate the result."""
++    if not layers:
++        raise ValueError("load_config requires at least one layer")
++
+     merged: dict[str, Any] = {}
+     for layer in layers:
+         merged = deep_merge(merged, layer)
+diff --git a/cfgloader/merge.py b/cfgloader/merge.py
+index c05e2d7..61f85ac 100755
+--- a/cfgloader/merge.py
++++ b/cfgloader/merge.py
+@@ -4,8 +4,39 @@ from __future__ import annotations
+ 
+ from typing import Any
+ 
++#: Sentinel value that removes a key from the merged result.
++DELETE = "__DELETE__"
++
++
++def _copy(value: Any) -> Any:
++    """Recursively copy ``dict``/``list`` containers, leaving scalars as-is.
++
++    Used so that no container in the merged result aliases an input layer.
++    """
++    if isinstance(value, dict):
++        return {k: _copy(v) for k, v in value.items()}
++    if isinstance(value, list):
++        return [_copy(v) for v in value]
++    return value
++
+ 
+ def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+-    merged = dict(base)
+-    merged.update(override)
++    """Recursively merge ``override`` onto ``base`` without mutating either.
++
++    * nested ``dict`` values are merged recursively;
++    * lists and scalars in ``override`` replace the value from ``base``;
++    * an ``override`` value of ``"__DELETE__"`` removes the key entirely.
++    """
++    merged: dict[str, Any] = {key: _copy(value) for key, value in base.items()}
++
++    for key, value in override.items():
++        if value == DELETE:
++            merged.pop(key, None)
++            continue
++        existing = merged.get(key)
++        if isinstance(existing, dict) and isinstance(value, dict):
++            merged[key] = deep_merge(existing, value)
++        else:
++            merged[key] = _copy(value)
++
+     return merged

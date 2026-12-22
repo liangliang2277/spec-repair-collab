@@ -1,10 +1,12 @@
 ## Experiment Summary (Overall)
 
-| Mode | Runs | Visible Pass | Held-out Pass | Avg Latency (s) | Avg Tokens | Est. Cost (USD) | Adherence |
+| Mode | Runs | Visible Pass | Held-out Pass | Avg Latency (s) | Avg Tokens | Est. Cost (USD) | Role Participation* |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `simple_oneshot` | 39 | 36/39 (92.3%) | 36/39 (92.3%) | 13.24 ± 4.18 | 32505.03 ± 8137.78 | $0.01552 | N/A |
 | `single` | 39 | 39/39 (100.0%) | 39/39 (100.0%) | 13.73 ± 7.23 | 47683.23 ± 30418.33 | $0.02277 | N/A |
 | `spec_repair` | 39 | 39/39 (100.0%) | 39/39 (100.0%) | 35.81 ± 8.79 | 110635.79 ± 37863.32 | $0.05283 | 39/39 (100.0%) |
+
+* `adherent` in the historical JSON records whether the workflow reported all required roles. It does not establish OpenCollab Adherence or read-only isolation. Costs use an assumed 75/25 input/output token split and fixed local prices.
 
 ## Per-Task Breakdown
 

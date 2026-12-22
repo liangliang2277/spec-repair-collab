@@ -1,0 +1,197 @@
+diff --git a/cfgloader/interpolate.py b/cfgloader/interpolate.py
+index 450b34f..118e344 100755
+--- a/cfgloader/interpolate.py
++++ b/cfgloader/interpolate.py
+@@ -2,7 +2,6 @@
+ 
+ from __future__ import annotations
+ 
+-import re
+ from typing import Any
+ 
+ 
+@@ -14,30 +13,105 @@ class ConfigCycleError(ConfigError):
+     pass
+ 
+ 
+-_REF_RE = re.compile(r"\$\{([^}]+)\}")
++def _copy(value: Any) -> Any:
++    """Deep-copy the container types we support (dicts and lists)."""
++    if isinstance(value, dict):
++        return {k: _copy(v) for k, v in value.items()}
++    if isinstance(value, list):
++        return [_copy(v) for v in value]
++    return value
++
++
++def _tokenize(text: str) -> list[tuple[str, str]]:
++    """Split ``text`` into ``("text", ...)`` and ``("ref", expr)`` tokens.
++
++    ``$${...}`` is an escape: it renders as the literal ``${...}`` and is never
++    interpolated.  A ``$`` that does not start an escape or a reference is kept
++    verbatim, so ``$$${x}`` renders as ``$`` followed by the interpolated value
++    of ``x``.
++    """
++    tokens: list[tuple[str, str]] = []
++    buf: list[str] = []
++    i = 0
++    n = len(text)
++
++    def flush() -> None:
++        if buf:
++            tokens.append(("text", "".join(buf)))
++            buf.clear()
++
++    while i < n:
++        if text.startswith("${", i):
++            end = text.find("}", i + 2)
++            if end != -1:
++                if buf and buf[-1] == "$":
++                    # The preceding "$" escapes this reference: emit it as
++                    # literal text instead of interpolating.
++                    buf[-1] = "${" + text[i + 2 : end] + "}"
++                else:
++                    flush()
++                    tokens.append(("ref", text[i + 2 : end]))
++                i = end + 1
++                continue
++        buf.append(text[i])
++        i += 1
++
++    flush()
++    return tokens
+ 
+ 
+ def interpolate_config(root: dict[str, Any], env: dict[str, str] | None = None) -> dict[str, Any]:
+-    env_map = env or {}
++    """Interpolate every string in ``root`` (nested dicts and lists included)."""
++    env_map: dict[str, str] = {} if env is None else env
++    # Reference expressions currently being resolved, used for cycle detection.
++    stack: list[str] = []
+ 
+     def _lookup(expr: str) -> Any:
+-        if expr.startswith("ENV:"):
+-            var = expr[4:]
+-            if var not in env_map:
++        """Resolve a single reference expression to its (interpolated) value."""
++        if expr in stack:
++            raise ConfigCycleError(
++                "Circular reference detected: " + " -> ".join(stack + [expr])
++            )
++
++        stack.append(expr)
++        try:
++            if expr.startswith("ENV:"):
++                spec = expr[4:]
++                var, sep, default = spec.partition(":-")
++                if var in env_map:
++                    return env_map[var]
++                if sep:
++                    return default
+                 raise ConfigError(f"Missing env var {var}")
+-            return env_map[var]
+-        cur: Any = root
+-        for part in expr.split("."):
+-            if not isinstance(cur, dict) or part not in cur:
+-                raise ConfigError(f"Missing config key {expr}")
+-            cur = cur[part]
+-        return cur
++
++            cur: Any = root
++            for part in expr.split("."):
++                if not isinstance(cur, dict) or part not in cur:
++                    raise ConfigError(f"Missing config key {expr}")
++                cur = cur[part]
++            # Transitive resolution: the referenced value may itself contain
++            # references, so interpolate it before handing it back.
++            return _walk(cur)
++        finally:
++            stack.pop()
++
++    def _resolve_string(text: str) -> Any:
++        tokens = _tokenize(text)
++        if len(tokens) == 1 and tokens[0][0] == "ref":
++            # Whole-value reference: preserve the native type.
++            return _lookup(tokens[0][1])
++        out: list[str] = []
++        for kind, payload in tokens:
++            out.append(payload if kind == "text" else str(_lookup(payload)))
++        return "".join(out)
+ 
+     def _walk(val: Any) -> Any:
+         if isinstance(val, dict):
+             return {k: _walk(v) for k, v in val.items()}
++        if isinstance(val, list):
++            return [_walk(v) for v in val]
+         if isinstance(val, str):
+-            return _REF_RE.sub(lambda m: str(_lookup(m.group(1))), val)
++            return _resolve_string(val)
+         return val
+ 
+     return _walk(root)
+diff --git a/cfgloader/loader.py b/cfgloader/loader.py
+index d03de50..f18edf5 100755
+--- a/cfgloader/loader.py
++++ b/cfgloader/loader.py
+@@ -12,6 +12,10 @@ def load_config(
+     layers: list[dict[str, Any]],
+     env: dict[str, str] | None = None,
+ ) -> dict[str, Any]:
++    """Merge ``layers`` left-to-right, then interpolate the merged result."""
++    if not layers:
++        raise ValueError("load_config() requires at least one config layer")
++
+     merged: dict[str, Any] = {}
+     for layer in layers:
+         merged = deep_merge(merged, layer)
+diff --git a/cfgloader/merge.py b/cfgloader/merge.py
+index c05e2d7..f2f8f9d 100755
+--- a/cfgloader/merge.py
++++ b/cfgloader/merge.py
+@@ -4,8 +4,44 @@ from __future__ import annotations
+ 
+ from typing import Any
+ 
++#: Sentinel value used in an override layer to remove a key from the result.
++DELETE = "__DELETE__"
++
++
++def _copy(value: Any) -> Any:
++    """Return a deep copy of ``value`` for the container types we support.
++
++    Dicts and lists are rebuilt recursively so the result never shares mutable
++    objects with the input; every other value is treated as immutable and
++    returned as-is.
++    """
++    if isinstance(value, dict):
++        return {k: _copy(v) for k, v in value.items()}
++    if isinstance(value, list):
++        return [_copy(v) for v in value]
++    return value
++
+ 
+ def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+-    merged = dict(base)
+-    merged.update(override)
++    """Recursively merge ``override`` on top of ``base``.
++
++    * Nested dicts are merged key by key; lists and scalars in ``override``
++      replace the value from ``base``.
++    * A key mapped to the ``"__DELETE__"`` tombstone in ``override`` is omitted
++      from the result entirely (whether or not it exists in ``base``).
++    * Neither ``base`` nor ``override`` is mutated, at any nesting depth, and
++      the result shares no mutable objects with either input.
++    """
++    merged: dict[str, Any] = _copy(base)
++
++    for key, value in override.items():
++        if isinstance(value, str) and value == DELETE:
++            merged.pop(key, None)
++            continue
++        existing = merged.get(key)
++        if isinstance(existing, dict) and isinstance(value, dict):
++            merged[key] = deep_merge(existing, value)
++        else:
++            merged[key] = _copy(value)
++
+     return merged

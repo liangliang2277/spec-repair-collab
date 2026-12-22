@@ -22,7 +22,7 @@ Because `row["ok"]` remains `False` until **all** tests in that command pass sim
 
 ## Environment
 
-- **OpenCollab version**: `0.9.6` (`main` checkout)
+- **OpenCollab version**: `0.9.6` (base commit `0d041faca476124d27f9e1d8ce9090decbfc166b`)
 - **OS**: Ubuntu Linux 6.6 (WSL2 x86_64)
 - **Python**: `3.10.12`, `pytest 9.0.3`
 
@@ -30,7 +30,7 @@ Because `row["ok"]` remains `False` until **all** tests in that command pass sim
 
 ## Minimal Deterministic Reproduction (Zero API Required)
 
-Save and run [`scripts/repro_weave_issue.py`](../scripts/repro_weave_issue.py) against unmodified `main`:
+Run `scripts/repro_weave_issue.py` from the companion project against an unmodified OpenCollab `v0.9.6` checkout (replace this sentence with the public repository URL when filing the issue):
 
 - A 4-test pytest suite (`test_add`, `test_sub`, `test_mul`, `test_div`) verified via a single command: `python -m pytest tests/test_calc.py -q`.
 - `WeaveConfig(max_repair_rounds=3, stagnant_round_limit=2)` (the framework defaults).
@@ -90,4 +90,4 @@ Round 3 is never attempted even though both Round 1 and Round 2 made parser-veri
 - `incremental_repair_1_to_4`: `delivery_ok=True`, `repair_stop_reason="passed"`, `repair_rounds_executed=3`, `observable_progress=[True, True, True]`.
 - `true_stagnation_1_1_1`: `delivery_ok=False`, `repair_stop_reason="rounds_without_observable_progress"`, `repair_rounds_executed=2`.
 - `oscillation_add_vs_sub`: `delivery_ok=False`, `repair_stop_reason="rounds_without_observable_progress"`, `repair_rounds_executed=2`.
-- All existing OpenCollab tests, `ruff check`, and `lint-imports` pass with 0 regressions.
+- The 78 tests in `tests/workflows/test_weave_execution.py`, `ruff check`, and `lint-imports` passed in the recorded local validation; the full OpenCollab test suite was not established by this evidence.

@@ -1,0 +1,118 @@
+{
+  "preset": "v1",
+  "config_effective": {
+    "diagnoser_share": 0.25,
+    "coder_share": 0.65,
+    "reviewer_share": 0.25,
+    "direct_doc_read": true,
+    "enable_probe": false
+  },
+  "delivery_ok": true,
+  "verifier_ok": true,
+  "review_verdict": null,
+  "repair_rounds": 0,
+  "tokens_spent": 153774,
+  "elapsed_seconds": 40.302,
+  "roles_participated": [
+    "coder",
+    "diagnoser",
+    "reviewer"
+  ],
+  "readonly_integrity_ok": true,
+  "readonly_hash_checks": [
+    {
+      "phase": "diagnoser",
+      "sha256_before": "5f810015ddda058e8f45d192d9fe9dbbd3165feff45b6b64c1ca1fce69c32886",
+      "sha256_after": "5f810015ddda058e8f45d192d9fe9dbbd3165feff45b6b64c1ca1fce69c32886",
+      "unchanged": true
+    },
+    {
+      "phase": "reviewer",
+      "sha256_before": "778d81973acbd37c2e906647b72c22303d44bd4aeb7c6b6786cea82e5e85d9b9",
+      "sha256_after": "778d81973acbd37c2e906647b72c22303d44bd4aeb7c6b6786cea82e5e85d9b9",
+      "unchanged": true
+    }
+  ],
+  "adherent": true,
+  "diagnosis": {
+    "root_causes": [
+      "cfgloader/merge.py: `deep_merge` is a shallow `dict(base)` + `update(override)`, so a nested dict in `override` wholesale replaces the nested dict in `base` instead of recursing. This is the direct cause of the failing test (db.port is lost).",
+      "cfgloader/merge.py: no defensive copying of nested values — `dict(base)`/`update` share nested dict/list objects with the inputs, so later mutation of the merged result (or of a layer) aliases and corrupts `base`/`override`, violating the 'without mutating base or override (including nested lists/dicts!)' contract.",
+      "cfgloader/merge.py: the `\"__DELETE__\"` tombstone is not implemented at all — a key mapped to `\"__DELETE__\"` in `override` is currently copied into the merged dict instead of being omitted (both when it exists in `base` and when introduced standalone).",
+      "cfgloader/interpolate.py: `_lookup` has no support for the `${ENV:VAR_NAME:-default_val}` form — it treats the whole `VAR_NAME:-default_val` string as the env var name, so defaults never apply and a missing var raises `ConfigError` even when a `:-` default was supplied.",
+      "cfgloader/interpolate.py: `_lookup` raises `ConfigError` for any missing env var unconditionally; the spec requires using the `:-` default when the key is absent from `env`, and only raising `ConfigError` when no default was given. (Also must treat `env['X'] == ''` as *set* and return `''`.)",
+      "cfgloader/interpolate.py: escaped `$${literal}` is not handled — `_REF_RE` matches the `${literal}` part of `$${literal}` and interpolates it, instead of rendering the literal `${literal}`.",
+      "cfgloader/interpolate.py: whole-value type preservation is missing — `_REF_RE.sub(lambda m: str(...))` always stringifies, so `\"${db.port}\"` yields `\"5432\"` instead of the native `int`/`bool`/`list`/`dict`; embedded references (`\"host:${db.port}\"`) must still stringify.",
+      "cfgloader/interpolate.py: no transitive resolution — a resolved value that is itself a reference string (e.g. `${a}` -> `${b}` -> `42`) is returned raw rather than re-resolved, so chains never fully resolve.",
+      "cfgloader/interpolate.py: `ConfigCycleError` is defined but never raised — there is no in-progress/visiting stack, so `${a}` -> `${b}` -> `${a}` recurses (or silently returns an unresolved reference) instead of raising `ConfigCycleError(ConfigError)`.",
+      "cfgloader/interpolate.py: `_walk` only recurses into `dict`; `list` values are returned untouched, so strings inside lists are never interpolated (violates 'interpolates all strings across nested dicts and lists').",
+      "cfgloader/loader.py: `load_config` does not raise `ValueError` when `layers` is empty; it silently returns `{}` (interpolated), violating the pipeline contract.",
+      "cfgloader/loader.py: `load_config` does not validate that layers are dicts / does not guard against `None` layers; combined with the shallow merge this hides the deep-merge contract failure."
+    ],
+    "target_files": [
+      "cfgloader/merge.py",
+      "cfgloader/interpolate.py",
+      "cfgloader/loader.py"
+    ],
+    "repair_plan": [
+      "merge.py: rewrite `deep_merge` to build a brand-new result dict. For each key in `base`, deep-copy the value into the result (recursively copying dicts and lists) so the result never aliases `base`.",
+      "merge.py: for each key in `override`: if the value is the tombstone string `\"__DELETE__\"`, drop the key from the result (whether or not it existed in `base`); else if both `base[key]` and `override[key]` are dicts, recurse `deep_merge(base[key], override[key])`; else set the key to a deep copy of the override value (lists and scalars replace, copied defensively).",
+      "merge.py: ensure the tombstone check is applied to keys introduced standalone by `override` too (i.e. never emit a key whose override value is `\"__DELETE__\"`), and that a tombstone nested inside a sub-dict is honored by the recursive call.",
+      "merge.py: add a small `_copy` helper (recursive dict/list copy) and use it for both base and override values so neither input is mutated and no nested object is shared with the result.",
+      "interpolate.py: replace the single regex substitution with a scanner that first recognizes the escape `$${...}` and emits the literal `${...}` (no lookup), then recognizes `${...}` references; keep the reference body regex `[^}]+`.",
+      "interpolate.py: parse the reference body: if it starts with `ENV:`, split off an optional `:-default` suffix (split on the first `:-`); if the var name is present in `env` return `env[var]` (including the empty string), else return the default if `:-` was given, else raise `ConfigError`. Otherwise treat the body as a dot-separated path into the merged root, raising `ConfigError` on a missing/non-dict intermediate.",
+      "interpolate.py: implement whole-value type preservation — if the entire string is exactly one reference (no surrounding text, no escapes), return the resolved value with its native type; if the string contains any literal text or multiple references, stringify each resolved scalar and concatenate.",
+      "interpolate.py: implement transitive resolution with a `visiting` set/stack: when a lookup resolves to a string that itself contains references, resolve it recursively; if the expression is already in the visiting stack, raise `ConfigCycleError` (subclass of `ConfigError`). Pop the stack entry on success so sibling references to the same key are not falsely flagged.",
+      "interpolate.py: make `_walk` recurse into `list` (and `tuple` if present) as well as `dict`, returning new containers, so strings nested in lists are interpolated; leave non-str scalars untouched.",
+      "interpolate.py: keep `env_map = env or {}` semantics but ensure an explicitly empty-string value is treated as set (use `var in env_map`, not truthiness).",
+      "loader.py: raise `ValueError` when `layers` is empty (before merging), then merge left-to-right with `deep_merge` starting from `{}` and finally call `interpolate_config(merged, env=env)`.",
+      "loader.py: keep the pipeline order (merge all layers first, then interpolate once) so references can point at keys contributed by any layer."
+    ],
+    "edge_cases": [
+      "`deep_merge` must not mutate `base` or `override`, including nested dicts and lists — verify by deep-comparing inputs before/after and by mutating the result afterwards.",
+      "Lists in `override` replace (not concatenate) the base list, and the resulting list must be a copy, not the same object as `override`'s list.",
+      "A key mapped to `\"__DELETE__\"` must be absent from the result even if it exists in `base`; a standalone `\"__DELETE__\"` key in `override` must also be absent.",
+      "A tombstone nested inside a sub-dict must be honored by the recursive merge (e.g. `{\"db\": {\"port\": \"__DELETE__\"}}` removes `db.port` while keeping `db.host`).",
+      "Type mismatch on merge: if `base[k]` is a dict and `override[k]` is a scalar/list (or vice versa), the override wins wholesale rather than raising.",
+      "`load_config([])` must raise `ValueError`; a single-layer call must still work.",
+      "`${ENV:X}` with `X` missing and no `:-` must raise `ConfigError`; with `:-default` must return `default`; with `env['X'] == ''` must return `''` (empty string counts as set).",
+      "`${ENV:X:-}` (empty default) must return `''` rather than raising.",
+      "`$${literal}` renders as the literal `${literal}` and performs no lookup; `$$${x}` should render `$` + resolved value (escape consumes exactly one `$`).",
+      "Whole-value reference `\"${db.port}\"` preserves `int`/`bool`/`list`/`dict`; embedded `\"host:${db.port}\"` stringifies the scalar; a string with two references is always a `str`.",
+      "Transitive chains `${a}` -> `${b}` -> `42` resolve fully to `42` (preserving native type when whole-value).",
+      "Cycles `${a}` -> `${b}` -> `${a}` raise `ConfigCycleError`, which must be a subclass of `ConfigError`; self-reference `${a}` -> `${a}` also raises.",
+      "Repeated (non-cyclic) references to the same key from sibling positions must NOT be reported as a cycle (visiting stack must be popped).",
+      "Interpolation must descend into lists and dicts nested arbitrarily deep, and into dicts inside lists.",
+      "Missing config path (`${no.such.key}`) raises `ConfigError`; traversing through a non-dict intermediate also raises `ConfigError`.",
+      "Interpolation happens once on the fully merged root, so a reference may point at a key supplied by a later layer.",
+      "Non-string scalars (int, bool, None) pass through interpolation unchanged."
+    ]
+  },
+  "review": null,
+  "rounds_history": [],
+  "role_telemetry": [
+    {
+      "role": "diagnoser",
+      "elapsed_s": 11.323,
+      "tokens": 18914,
+      "captured": true,
+      "workspace_unchanged": true
+    },
+    {
+      "role": "coder",
+      "elapsed_s": 23.024,
+      "tokens": 122366,
+      "hard_budget_tokens": 130705,
+      "steps": 14,
+      "status": "stopped",
+      "reason": "budget exhausted before model call: conservative input reservation requires 18246 of 8339 remaining tokens, leaving no output headroom"
+    },
+    {
+      "role": "reviewer",
+      "elapsed_s": 1.26,
+      "tokens": 12494,
+      "verdict": null,
+      "workspace_unchanged": true
+    }
+  ]
+}

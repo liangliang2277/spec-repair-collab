@@ -26,7 +26,7 @@ def summarize(runs: list[dict[str, Any]]) -> str:
     lines = [
         "## Experiment Summary (Overall)",
         "",
-        "| Mode | Runs | Visible Pass | Held-out Pass | Avg Latency (s) | Avg Tokens | Est. Cost (USD) | Adherence |",
+        "| Mode | Runs | Visible Pass | Held-out Pass | Avg Latency (s) | Avg Tokens | Est. Cost (USD) | Role Participation* |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for mode, rows in sorted(by_mode.items()):
@@ -42,6 +42,11 @@ def summarize(runs: list[dict[str, Any]]) -> str:
             f"| `{mode}` | {n} | {vis}/{n} ({100*vis/n:.1f}%) | {held}/{n} ({100*held/n:.1f}%) "
             f"| {lat} | {tok} | ${cost:.5f} | {adh_str} |"
         )
+
+    lines.extend([
+        "",
+        "* `adherent` in the historical JSON records whether the workflow reported all required roles. It does not establish OpenCollab Adherence or read-only isolation. Costs use an assumed 75/25 input/output token split and fixed local prices.",
+    ])
 
     # Per-task breakdown
     by_task_mode: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)

@@ -1,0 +1,158 @@
+diff --git a/cfgloader/interpolate.py b/cfgloader/interpolate.py
+index 450b34f..7af2725 100755
+--- a/cfgloader/interpolate.py
++++ b/cfgloader/interpolate.py
+@@ -16,16 +16,34 @@ class ConfigCycleError(ConfigError):
+ 
+ _REF_RE = re.compile(r"\$\{([^}]+)\}")
+ 
++#: Matches an escaped reference (``$${...}``) or a real one (``${...}``).
++#: The escaped alternative comes first so ``$${x}`` is never seen as a
++#: reference; the ``$`` before the escape is consumed, so ``$$${x}`` renders
++#: as a literal ``$`` followed by an interpolated ``${x}``.
++_TOKEN_RE = re.compile(r"\$\$\{([^}]*)\}|\$\{([^}]+)\}")
++
++#: Maximum number of transitive resolution rounds for a single string.
++_MAX_DEPTH = 100
++
+ 
+ def interpolate_config(root: dict[str, Any], env: dict[str, str] | None = None) -> dict[str, Any]:
++    """Interpolate ``${...}`` references throughout ``root``.
++
++    ``root`` is not mutated; a new structure is returned.  Strings inside
++    nested dicts and lists are interpolated.
++    """
+     env_map = env or {}
+ 
+     def _lookup(expr: str) -> Any:
+         if expr.startswith("ENV:"):
+-            var = expr[4:]
+-            if var not in env_map:
+-                raise ConfigError(f"Missing env var {var}")
+-            return env_map[var]
++            body = expr[4:]
++            var, sep, default = body.partition(":-")
++            if var in env_map:
++                return env_map[var]
++            if sep:
++                return default
++            raise ConfigError(f"Missing env var {var}")
++
+         cur: Any = root
+         for part in expr.split("."):
+             if not isinstance(cur, dict) or part not in cur:
+@@ -33,11 +51,47 @@ def interpolate_config(root: dict[str, Any], env: dict[str, str] | None = None)
+             cur = cur[part]
+         return cur
+ 
+-    def _walk(val: Any) -> Any:
++    def _resolve(expr: str, seen: frozenset[str]) -> Any:
++        """Resolve a single reference expression, following chains."""
++        if expr in seen:
++            raise ConfigCycleError(f"Circular reference: {expr}")
++        value = _lookup(expr)
++        if isinstance(value, str):
++            return _interpolate_string(value, seen | {expr})
++        return value
++
++    def _interpolate_string(text: str, seen: frozenset[str]) -> Any:
++        """Interpolate ``text``; whole-value references keep their type."""
++        # A whole-value reference must not be an escape: ``$${x}`` renders as
++        # the literal ``${x}``, so it must go through the token scanner.
++        if not text.startswith("$$"):
++            whole = _REF_RE.fullmatch(text)
++            if whole is not None:
++                return _resolve(whole.group(1), seen)
++
++        def _replace(match: re.Match[str]) -> str:
++            escaped, expr = match.group(1), match.group(2)
++            if escaped is not None:
++                return "${" + escaped + "}"
++            return str(_resolve(expr, seen))
++
++        return _TOKEN_RE.sub(_replace, text)
++
++    def _walk(val: Any, seen: frozenset[str]) -> Any:
+         if isinstance(val, dict):
+-            return {k: _walk(v) for k, v in val.items()}
++            return {k: _walk(v, seen) for k, v in val.items()}
++        if isinstance(val, list):
++            return [_walk(v, seen) for v in val]
+         if isinstance(val, str):
+-            return _REF_RE.sub(lambda m: str(_lookup(m.group(1))), val)
++            result: Any = val
++            for _ in range(_MAX_DEPTH):
++                if not isinstance(result, str):
++                    break
++                new = _interpolate_string(result, seen)
++                if new == result:
++                    break
++                result = new
++            return result
+         return val
+ 
+-    return _walk(root)
++    return _walk(root, frozenset())
+diff --git a/cfgloader/loader.py b/cfgloader/loader.py
+index d03de50..ddb6a97 100755
+--- a/cfgloader/loader.py
++++ b/cfgloader/loader.py
+@@ -12,6 +12,13 @@ def load_config(
+     layers: list[dict[str, Any]],
+     env: dict[str, str] | None = None,
+ ) -> dict[str, Any]:
++    """Merge ``layers`` left-to-right, then interpolate the merged result.
++
++    Raises ``ValueError`` when ``layers`` is empty.
++    """
++    if not layers:
++        raise ValueError("load_config requires at least one layer")
++
+     merged: dict[str, Any] = {}
+     for layer in layers:
+         merged = deep_merge(merged, layer)
+diff --git a/cfgloader/merge.py b/cfgloader/merge.py
+index c05e2d7..94699b4 100755
+--- a/cfgloader/merge.py
++++ b/cfgloader/merge.py
+@@ -4,8 +4,38 @@ from __future__ import annotations
+ 
+ from typing import Any
+ 
++#: Sentinel value that removes a key from the merged result.
++DELETE = "__DELETE__"
++
++
++def _copy(value: Any) -> Any:
++    """Return a defensive deep copy of ``value`` (dicts and lists only)."""
++    if isinstance(value, dict):
++        return {k: _copy(v) for k, v in value.items()}
++    if isinstance(value, list):
++        return [_copy(v) for v in value]
++    return value
++
+ 
+ def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+-    merged = dict(base)
+-    merged.update(override)
++    """Recursively merge ``override`` on top of ``base``.
++
++    Nested dicts are merged recursively; lists and scalars in ``override``
++    replace the value in ``base``.  Neither ``base`` nor ``override`` is
++    mutated (or aliased by the result).  An ``override`` value of exactly
++    ``"__DELETE__"`` removes the key from the merged dict.
++    """
++    merged: dict[str, Any] = {k: _copy(v) for k, v in base.items()}
++
++    for key, value in override.items():
++        if isinstance(value, str) and value == DELETE:
++            merged.pop(key, None)
++            continue
++
++        existing = merged.get(key)
++        if isinstance(existing, dict) and isinstance(value, dict):
++            merged[key] = deep_merge(existing, value)
++        else:
++            merged[key] = _copy(value)
++
+     return merged
