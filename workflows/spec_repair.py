@@ -79,7 +79,7 @@ _BLOCKED_EVENTS = {
     "os.rename", "os.replace", "os.chmod", "os.chown", "os.link", "os.symlink",
     "os.truncate", "os.system", "os.exec", "os.spawn", "os.posix_spawn",
     "os.fork", "subprocess.Popen", "shutil.rmtree", "shutil.move",
-    "shutil.copyfile", "ctypes.dlopen", "ctypes.dlsym",
+    "shutil.copyfile", "ctypes.dlopen", "ctypes.dlsym", "sqlite3.connect",
 }
 
 def _readonly_audit_hook(event, args):
@@ -450,8 +450,8 @@ async def spec_repair(ctx: WorkflowContext, args: dict[str, Any]) -> dict[str, A
     def _approved(v_ok: bool, rev: dict[str, Any] | None) -> bool:
         if not v_ok:
             return False
-        if rev is None:
-            return True
+        if not isinstance(rev, dict):
+            return False
         return rev.get("verdict") == "APPROVE"
 
     # 5. Bounded Repair Loop

@@ -1,10 +1,15 @@
-"""Single-factor controlled ablation from spec_repair v1 to v2 with trace & patch archiving.
+"""Historical staged configuration comparison from spec_repair v1 to v2.
 
-Runs 4 arms changing ONE factor at a time on Tasks 10 & 11 (3 repeats each = 24 runs):
+Runs 4 arms on Tasks 10 & 11 (3 repeats each = 24 attempts). Some transitions
+change multiple settings; this is not a single-factor causal ablation.
   A0_v1_repro          : budget=140k, coder_share=0.55, direct_doc_read=False, enable_probe=False
   A1_budget_only       : budget=220k, coder_share=0.65, direct_doc_read=False, enable_probe=False
   A2_budget_plus_doc   : budget=220k, coder_share=0.65, direct_doc_read=True,  enable_probe=False
   A3_v2_with_probe     : budget=220k, coder_share=0.65, direct_doc_read=True,  enable_probe=True
+
+A0 -> A1 changes both total budget and coder share. A2 -> A3 also changes
+diagnoser and reviewer shares through the v2 preset. Arm names are retained to
+match the archived JSON; do not interpret them as isolated treatment effects.
 """
 
 from __future__ import annotations

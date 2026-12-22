@@ -283,3 +283,62 @@ async def test_python_probe_blocks_mutation_and_isolates_live_workspace(tmp_path
     # Live workspace digest is 100% unchanged!
     assert snapshot_workspace_sha256(ws) == before_digest
     assert not (ws / "new_evil.txt").exists()
+
+
+async def test_empty_review_is_rejected_not_approved(tmp_path):
+    """If Reviewer fails to emit structured_output (review is None), delivery_ok MUST be False."""
+    tasks = {t.task_id: t for t in load_benchmarks(BENCHMARKS_DIR)}
+    task = tasks["01_interval_scheduler"]
+    ws = materialize_workspace(task, tmp_path / "repo")
+
+    class MissingReviewModel(ScriptedRepairModel):
+        async def complete(self, messages, tools=None, **kwargs):
+            user_msg = next((m["content"] for m in messages if m["role"] == "user"), "")
+            if "You are the Coder in a multi-agent" in user_msg:
+                if any(m["role"] == "tool" for m in messages):
+                    return LLMResponse(content="Done.", usage=Usage(50, 20), finish_reason="stop")
+                return LLMResponse(
+                    tool_calls=[
+                        {
+                            "id": "coder-complete",
+                            "type": "function",
+                            "function": {
+                                "name": "file_write",
+                                "arguments": json.dumps(
+                                    {
+                                        "path": "scheduler.py",
+                                        "mode": "create",
+                                        "overwrite": True,
+                                        "content": COMPLETE_SCHEDULER,
+                                    }
+                                ),
+                            },
+                        }
+                    ],
+                    usage=Usage(100, 60),
+                    finish_reason="tool_calls",
+                )
+            if "READ-ONLY Adversarial Reviewer" in user_msg:
+                # Returns plain prose without calling structured_output -> review becomes None
+                return LLMResponse(content="Looks fine to me.", usage=Usage(40, 10), finish_reason="stop")
+            return await super().complete(messages, tools=tools, **kwargs)
+
+    oc = OpenCollab(ws, model="mock-offline", config={"max_output_tokens": 256})
+    res = await oc.workflow(
+        spec_repair,
+        {
+            "task": task.spec,
+            "check_command": f"{sys.executable} -m pytest tests/ -q",
+            "max_repair_rounds": 0,
+            "allow_unisolated_shell": True,
+        },
+        llm=MissingReviewModel(),
+        budget=50_000,
+        trace=False,
+    )
+    assert res.ok, res.reason
+    out = res.output
+    assert out["verifier_ok"] is True
+    assert out["review"] is None
+    assert out["review_verdict"] is None
+    assert out["delivery_ok"] is False
