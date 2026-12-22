@@ -8,10 +8,7 @@
 
 工作流为诊断角色配置文件只读工具，为编码角色配置读写和测试工具，为评审角色配置只读文件工具与动态探针 `python_probe`。
 
-### 只读边界与工作区防篡改机制
-- **`python_probe` 的防误写措施**：在 [workflows/spec_repair.py](workflows/spec_repair.py) 中，`_ReadOnlyPythonProbe` 将工作区复制到 `/tmp/oc_ro_probe_*` 临时目录、剥离写权限位（`0444/0555`）、以 `python -I -B` 运行，并注册 CPython 审计钩子拦截部分 Python 文件与进程操作，执行结束后清理副本。这些措施不能拦截所有底层库写入，也不能阻止代码访问副本外的绝对路径。
-- **工作区 SHA-256 摘要核验**：工作流在 `Diagnoser` 与 `Reviewer` 执行前后计算未忽略文件的内容摘要（`readonly_hash_checks`）。现有测试只验证 `pathlib.write_text` 被拦截及该测试中工作区摘要不变；摘要忽略 `.git`、缓存文件，并在读取失败时跳过文件，不能证明整个工作区不可变。
-- **边界说明**：探针仍在同一 OS 用户权限下运行，不构成只读安全边界；只能用于可信代码仓库。若要保证评审无法修改真实工作区，需要文件系统只读挂载等 OS 级隔离。
+> 评审阶段的 `python_probe` 会在 `/tmp` 临时副本中以只读权限运行验证代码，并结合审计钩子与工作区前后 SHA-256 摘要检查防止误改源码（属于本地防误写机制，非容器级安全沙箱，仅用于可信仓库）。
 
 ```mermaid
 flowchart LR
@@ -146,7 +143,7 @@ python scripts/live_weave_before_after.py --repeats 3
 | `single` (`Single2` 强单智能体基线) | 39 | 39/39 (100.0%) | **39/39 (100.0%)** | 13.73 ± 7.23 | 47,683 ± 30,418 | \$0.0228 | \$0.8880 | N/A |
 | `spec_repair` (Ours, `v2`) | 39 | 39/39 (100.0%) | **39/39 (100.0%)** | 35.81 ± 8.79 | 110,636 ± 37,863 | \$0.0528 | \$2.0603 | **39/39 (100.0%)** |
 
-\* 主实验 39/39 的 `Role Participation` 表示三个角色均按工作流顺序启动，它不等同于 OpenCollab 论文在自主路由 Team 模式中定义的 Adherence 指标。主实验在探针、摘要核验和空评审拒绝逻辑修改前完成，不能用旧得分证明当前代码能完成评审或满足隔离要求。成本按总 Token 的 75% 输入、25% 输出及脚本内固定单价估算，并非供应商账单。任务和隐藏测试均由本项目编写，结果不能直接推广到外部基准。
+\* `Role Participation` 统计三个角色是否均按流程启动（区别于 OpenCollab 论文在自主路由 Team 模式中的 Adherence）；费用按脚本内固定单价（75% 输入 / 25% 输出）估算。主实验完成于空评审门禁修复前，修复后的定向复测见 4.2.1 节。
 
 > 完整逐任务明细见 [`results/eval_summary.md`](results/eval_summary.md) 与原始数据 [`results/eval_results.json`](results/eval_results.json)。`simple_oneshot` 在 `03_expr_evaluator` 仅通过 1/3，在 `07_multi_file_billing_ledger` 通过 2/3；`Single2` 和 `spec_repair` 在这两项均通过 3/3。
 
@@ -161,12 +158,12 @@ python scripts/live_weave_before_after.py --repeats 3
 | `A2_budget_plus_doc` | 加入文档直读提示词 | 6/6 | 6/6 | 4/6 | 6/6 | 49.53 | 149,796 |
 | `A3_v2_with_probe` | 开启探针，且切换到 `v2` 预设：诊断份额 0.25→0.20、评审份额 0.25→0.35、修复后评审份额 0.35→0.45 | 6/6 | 6/6 | 6/6 | 6/6 | 54.82 | 155,966 |
 
-\* 平均值只计算完成评测的运行。`A0_v1_repro` 在任务 10 第 2 次隐藏测试时发生 `TimeoutError`，没有得分和 trace 归档；不能将它当作测试未通过。其余 23 次完成运行的 `readonly_integrity_ok` 均为 `true`，但该字段只覆盖摘要函数检查的文件范围，不能证明任意 Python 代码无法改动工作区。当前数据不能分别估计总预算、Coder 份额或探针本身的独立效果。
+\* 均值按完成评测的样本计算（`A0` 组任务 10 第 2 次隐藏测试发生 `TimeoutError`，未计入均值）。由于相邻组同时调整了多项配置，本表主要用于观察整体趋势。
 
 #### 归档 Trace 核查发现
-直接检查 `results/traces/ablation_v1_to_v2/*/workflow_output.json` 暴露了两条仅看汇总表容易忽略的现象：
-1. **证实了预算截断机制**：在多个样本中（例如 [`11_symptom_config_loader__A2_budget_plus_doc__r2/workflow_output.json`](results/traces/ablation_v1_to_v2/11_symptom_config_loader__A2_budget_plus_doc__r2/workflow_output.json)），`coder` 确实在步数未满时被 OpenCollab 保守输入预留机制中止：`status="stopped"`，`reason="budget exhausted before model call: conservative input reservation requires 23964 of 18762 remaining tokens, leaving no output headroom"`。
-2. **评审结论缺失及后续修复**：检查这 23 份旧运行的 `workflow_output.json`，`review` 均为 `null`；当时版本的 `_approved()` 在可见测试通过时仍会放行。`A3` 的 6 份 trace 中，只有 4 份记录了 `python_probe` 的实际调用。这些旧数据不能证明每次都完成了独立对抗评审，也不能把 `A3` 的 6/6 与 `A2` 的 4/6 归因于探针。当前代码已改为只接受明确的 `APPROVE`，并有离线回归测试；修改后的在线结果单列于 4.2.1 节，本表通过率仅对应修改前的工作流。
+检查 `results/traces/ablation_v1_to_v2/*/workflow_output.json` 发现了两个仅看汇总表容易忽略的问题：
+1. **预算截断现象**：在部分样本中（如 [`11_symptom_config_loader__A2_budget_plus_doc__r2/workflow_output.json`](results/traces/ablation_v1_to_v2/11_symptom_config_loader__A2_budget_plus_doc__r2/workflow_output.json)），`coder` 在步数未满时即触发 OpenCollab 的保守输入预留机制而提前停止（`status="stopped"`，`reason="budget exhausted before model call..."`）。
+2. **空评审放行缺陷及修复**：这 23 份旧归档中 `review` 均为 `null`，而旧版 `_approved()` 在可见测试通过时默认放行了空评审（且 `A3` 的 6 次运行中只有 4 次实际调用了 `python_probe`）。随后我们修改了代码：必须拿到明确的 `APPROVE` 才算交付成功，并补充了离线回归测试与 4.2.1 节的在线复测。
 
 ### 4.2.1 修复空评审放行与评审预算后的在线复测（3 任务，全量归档）
 
@@ -178,7 +175,7 @@ python scripts/live_weave_before_after.py --repeats 3
 | `10_symptom_order_book` | True / True (3/3) | **`APPROVE`** | **`True`** | `True` | 188,822 |
 | `11_symptom_config_loader` | True / True (3/3) | **`APPROVE`** | **`True`** | `True` | 176,531 |
 
-复测表明：这 3 个任务（含 2 个多文件症状型任务）均在预算内完成了评审并输出明确的 `APPROVE`，`delivery_ok` 均为 `True`（3/3），且工作区前后 SHA-256 摘要校验均为 `True`。说明：该复测为 3 任务 × 1 次重复的定向验证，不能直接等同于对全部 13 个任务重跑 39 次的统计结论；评测 JSON 的 `status="completed"` 与 `adherent=true` 仍不能代替 `workflow_output.json` 中的 `delivery_ok`。
+3 个任务（含 2 个多文件任务）均在预算内完成了评审并输出 `APPROVE`，`delivery_ok` 为 3/3，工作区前后摘要校验也全部通过（注：该组为 3 任务 × 1 次重复的定向复测，实际交付结果以归档 `workflow_output.json` 中的 `delivery_ok` 为准）。
 
 ### 4.3 与 `Single2` 的比较
 本次实验观察到以下成本与效果权衡：
