@@ -96,6 +96,10 @@ async def main() -> None:
     )
     args = parser.parse_args()
 
+    for path in (args.output, args.traces_dir):
+        if path.exists():
+            parser.error(f"{path} already exists; choose fresh --output and --traces-dir paths to preserve prior evidence")
+
     all_tasks = {t.task_id: t for t in load_benchmarks(REPO_ROOT / "benchmarks")}
     tasks = [all_tasks[tid] for tid in args.tasks]
 

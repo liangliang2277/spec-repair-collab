@@ -69,7 +69,7 @@ spec-repair-collab/
 └── results/
     ├── eval_results.json              # 主实验 117 次运行原始记录
     ├── eval_summary.md                # 主实验逐任务汇总表
-    ├── ablation_single_factor_v1_to_v2.json   # 24 次单因素消融原始记录
+    ├── ablation_single_factor_v1_to_v2.json   # 24 次逐级配置尝试记录（含 1 次超时）
     └── traces/ablation_v1_to_v2/      # 23 次完成运行的去敏 orchestration.jsonl、workflow_output.json 与 final.patch
 ```
 
@@ -107,9 +107,12 @@ PYTHONPATH=src python scripts/run_eval.py \
 
 python scripts/analyze_results.py results/eval_results.json --out results/eval_summary.md
 
-# 重现 v1 -> v2 四组逐级配置对照（完成评测的运行保存去敏 trace 与补丁）
+# 在当前代码上重新运行四组配置对照；写入新路径，保留历史证据
 OPENCOLLAB_CONFIG_FILE=/path/to/OpenCollab/configs/.env \
-PYTHONPATH=src python scripts/run_single_factor_ablation.py --repeats 3 --concurrency 4
+PYTHONPATH=src python scripts/run_single_factor_ablation.py \
+  --repeats 3 --concurrency 4 \
+  --output results/ablation_after_review_fix.json \
+  --traces-dir results/traces/ablation_after_review_fix
 ```
 
 ### 3.3 复现 OpenCollab Weave 框架缺陷与验证改进
@@ -143,7 +146,7 @@ python scripts/live_weave_before_after.py --repeats 3
 | `single` (`Single2` 强单智能体基线) | 39 | 39/39 (100.0%) | **39/39 (100.0%)** | 13.73 ± 7.23 | 47,683 ± 30,418 | \$0.0228 | \$0.8880 | N/A |
 | `spec_repair` (Ours, `v2`) | 39 | 39/39 (100.0%) | **39/39 (100.0%)** | 35.81 ± 8.79 | 110,636 ± 37,863 | \$0.0528 | \$2.0603 | **39/39 (100.0%)** |
 
-\* 主实验 39/39 的 `Role Participation` 表示三个角色均按工作流顺序启动，它不等同于 OpenCollab 论文在自主路由 Team 模式中定义的 Adherence 指标。主实验在本轮探针与摘要代码修改前完成，不能用 4.2 节新运行的摘要结果回推其权限隔离。成本按总 Token 的 75% 输入、25% 输出及脚本内固定单价估算，并非供应商账单。任务和隐藏测试均由本项目编写，结果不能直接推广到外部基准。
+\* 主实验 39/39 的 `Role Participation` 表示三个角色均按工作流顺序启动，它不等同于 OpenCollab 论文在自主路由 Team 模式中定义的 Adherence 指标。主实验在探针、摘要核验和空评审拒绝逻辑修改前完成，不能用旧得分证明当前代码能完成评审或满足隔离要求。成本按总 Token 的 75% 输入、25% 输出及脚本内固定单价估算，并非供应商账单。任务和隐藏测试均由本项目编写，结果不能直接推广到外部基准。
 
 > 完整逐任务明细见 [`results/eval_summary.md`](results/eval_summary.md) 与原始数据 [`results/eval_results.json`](results/eval_results.json)。`simple_oneshot` 在 `03_expr_evaluator` 仅通过 1/3，在 `07_multi_file_billing_ledger` 通过 2/3；`Single2` 和 `spec_repair` 在这两项均通过 3/3。
 
@@ -163,7 +166,7 @@ python scripts/live_weave_before_after.py --repeats 3
 #### 从归档 Trace 中发现的两条关键事实（而非仅看汇总通过率）
 直接检查 `results/traces/ablation_v1_to_v2/*/workflow_output.json` 暴露了两条仅看汇总表容易忽略的现象：
 1. **证实了预算截断机制**：在多个样本中（例如 [`11_symptom_config_loader__A2_budget_plus_doc__r2/workflow_output.json`](results/traces/ablation_v1_to_v2/11_symptom_config_loader__A2_budget_plus_doc__r2/workflow_output.json)），`coder` 确实在步数未满时被 OpenCollab 保守输入预留机制中止：`status="stopped"`，`reason="budget exhausted before model call: conservative input reservation requires 23964 of 18762 remaining tokens, leaving no output headroom"`。
-2. **评审结论缺失**：检查 23 份 `workflow_output.json`，`review` 均为 `null`；即使可见测试通过，`_approved()` 仍会放行。`A3` 的 6 份 trace 中，只有 4 份记录了 `python_probe` 的实际工具调用。因而本组数据证明评审角色曾启动，也有部分探针执行，但**不能证明每次都完成了独立对抗评审**。`A3` 的 6/6 与 `A2` 的 4/6 还同时受到预设中其他预算比例变化的影响，不能归因于探针。后续应要求 `review` 为明确的 `APPROVE` 才能交付，并留出评审预算后重新测量。
+2. **评审结论缺失及后续修复**：检查这 23 份旧运行的 `workflow_output.json`，`review` 均为 `null`；当时版本的 `_approved()` 在可见测试通过时仍会放行。`A3` 的 6 份 trace 中，只有 4 份记录了 `python_probe` 的实际调用。这些旧数据不能证明每次都完成了独立对抗评审，也不能把 `A3` 的 6/6 与 `A2` 的 4/6 归因于探针。当前代码已改为只接受明确的 `APPROVE`，并有离线回归测试；**修改后尚无新的在线评测结果**，本节通过率仅对应修改前的工作流。
 
 ### 4.3 与 `Single2` 的比较
 本次实验观察到以下成本与效果权衡：
