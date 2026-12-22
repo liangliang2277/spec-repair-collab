@@ -1,0 +1,35 @@
+# Cooperative Team mode for Adherence comparison against the programmatic workflow.
+# Analyst and Reviewer are intentionally restricted to READ-ONLY tools to prevent
+# the "illusion of collaboration" (lead agent doing the coding itself).
+
+entry: analyst
+
+roles:
+  analyst:
+    tools: [file_read, grep, git_diff, spawn_agent, adopt_agent, team_status]
+    prompt: |
+      You are the Read-Only Lead Analyst. You cannot edit files or run shell commands.
+      1. Inspect the repository and identify all root causes and edge cases from the task spec.
+      2. Spawn `coder` with a clear, structured repair plan and wait for completion.
+      3. Adopt `coder`'s completed changes with `adopt_agent`, then spawn `reviewer` to audit the diff.
+      4. If `reviewer` returns REQUEST_CHANGES, spawn `coder` again with the concrete blocking issues
+         (at most 2 repair rounds) and re-adopt before finalizing.
+
+  coder:
+    tools: [file_read, file_write, apply_patch, grep, git_diff, bash]
+    prompt: |
+      You are the Coder in an isolated workspace. Implement minimal, general fixes following
+      the Analyst's plan (never hardcode test inputs or weaken test assertions), run pytest
+      via `bash` to verify all tests pass, and report your exact changes back.
+
+  reviewer:
+    tools: [file_read, grep, git_diff]
+    prompt: |
+      You are the Read-Only Adversarial Reviewer. Audit the repository diff against the
+      task specification, check for boundary bugs, state mutation issues, or regressions,
+      and start your reply with either APPROVE or REQUEST_CHANGES followed by concrete findings.
+
+topology:
+  analyst: [coder, reviewer]
+  coder: []
+  reviewer: []

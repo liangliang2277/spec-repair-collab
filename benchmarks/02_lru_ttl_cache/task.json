@@ -1,0 +1,7 @@
+{
+  "task_id": "02_lru_ttl_cache",
+  "title": "LRU + TTL Cache with Lazy Expiration & Eviction Semantics",
+  "difficulty": "medium",
+  "spec": "Fix all bugs in `cache.py` implementing `LRUTTLCache(capacity, default_ttl, clock)`:\n1. Constructor validates `capacity >= 1` and `default_ttl > 0` (raise `ValueError` otherwise).\n2. Expiration boundary: an entry with `expires_at` is considered EXPIRED when `clock() >= expires_at`.\n3. `get(key, default=None)`: if missing or expired, remove expired entry if present, increment `misses`, and return `default`. Otherwise mark as most-recently used, increment `hits`, and return the value.\n4. `put(key, value, ttl=None)`: validate effective `ttl > 0` (raise `ValueError`). Updating an existing key MUST refresh both its value, its TTL, and its LRU recency. Before evicting a live entry for capacity, purge all expired entries first so expired items never evict live items. Only count live evictions in `evictions`.\n5. `len(cache)` returns the number of currently non-expired entries.",
+  "check_command": "python -m pytest tests/ -q"
+}

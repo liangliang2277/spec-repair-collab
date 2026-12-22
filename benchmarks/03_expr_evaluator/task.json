@@ -1,0 +1,7 @@
+{
+  "task_id": "03_expr_evaluator",
+  "title": "Safe Arithmetic Expression Parser & Evaluator",
+  "difficulty": "hard",
+  "spec": "Fix all bugs in `evaluator.py` implementing `evaluate(expr: str, env: dict[str, float] | None = None) -> float`:\n1. Supported operators with standard precedence (lowest to highest): `+`/`-` (left-associative), `*`/`/` (left-associative), unary `+`/`-`, `**` (right-associative, binds TIGHTER than unary minus so `-2 ** 2 == -4` and `2 ** -1 == 0.5`).\n2. Parentheses `(...)` override precedence.\n3. Variables (identifiers matching `[A-Za-z_][A-Za-z0-9_]*`) resolve from `env`; unknown variables raise `NameError`.\n4. Division by zero raises `ZeroDivisionError`; malformed syntax or trailing unexpected tokens raise `SyntaxError`.\n5. Must NOT use Python's `eval()` or `exec()`.",
+  "check_command": "python -m pytest tests/ -q"
+}

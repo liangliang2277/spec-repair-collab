@@ -1,0 +1,95 @@
+[
+  {
+    "variant": "before_v096",
+    "repeat": 1,
+    "model": "deepseek-chat",
+    "delivery_ok": false,
+    "repair_stop_reason": "rounds_without_observable_progress",
+    "repair_rounds_executed": 2,
+    "observable_progress": [
+      false,
+      false
+    ],
+    "final_markers_count": 0,
+    "total_tokens": 30275,
+    "elapsed_seconds": 15.813
+  },
+  {
+    "variant": "after_fix",
+    "repeat": 1,
+    "model": "deepseek-chat",
+    "delivery_ok": true,
+    "repair_stop_reason": "passed",
+    "repair_rounds_executed": 3,
+    "observable_progress": [
+      true,
+      true,
+      true
+    ],
+    "final_markers_count": 5,
+    "total_tokens": 37378,
+    "elapsed_seconds": 19.294
+  },
+  {
+    "variant": "before_v096",
+    "repeat": 2,
+    "model": "deepseek-chat",
+    "delivery_ok": false,
+    "repair_stop_reason": "rounds_without_observable_progress",
+    "repair_rounds_executed": 2,
+    "observable_progress": [
+      false,
+      false
+    ],
+    "final_markers_count": 0,
+    "total_tokens": 27165,
+    "elapsed_seconds": 12.905
+  },
+  {
+    "variant": "after_fix",
+    "repeat": 2,
+    "model": "deepseek-chat",
+    "delivery_ok": true,
+    "repair_stop_reason": "passed",
+    "repair_rounds_executed": 3,
+    "observable_progress": [
+      true,
+      true,
+      true
+    ],
+    "final_markers_count": 5,
+    "total_tokens": 43492,
+    "elapsed_seconds": 22.367
+  },
+  {
+    "variant": "before_v096",
+    "repeat": 3,
+    "model": "deepseek-chat",
+    "delivery_ok": false,
+    "repair_stop_reason": "rounds_without_observable_progress",
+    "repair_rounds_executed": 2,
+    "observable_progress": [
+      false,
+      false
+    ],
+    "final_markers_count": 0,
+    "total_tokens": 27239,
+    "elapsed_seconds": 13.355
+  },
+  {
+    "variant": "after_fix",
+    "repeat": 3,
+    "model": "deepseek-chat",
+    "delivery_ok": true,
+    "repair_stop_reason": "passed",
+    "repair_rounds_executed": 3,
+    "observable_progress": [
+      true,
+      true,
+      true
+    ],
+    "final_markers_count": 5,
+    "total_tokens": 40368,
+    "elapsed_seconds": 17.955
+  }
+]

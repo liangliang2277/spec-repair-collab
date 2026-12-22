@@ -1,0 +1,62 @@
+[
+  {
+    "scenario": "incremental_repair_1_to_4",
+    "delivery_ok": true,
+    "repair_stop_reason": "passed",
+    "repair_rounds_executed": 3,
+    "observable_progress_per_round": [
+      true,
+      true,
+      true
+    ],
+    "stagnant_counts_per_round": [
+      0,
+      0,
+      0
+    ],
+    "final_progress_markers": [
+      "/root/opencollab-venv/bin/python -m pytest tests/test_calc.py -q",
+      "/root/opencollab-venv/bin/python -m pytest tests/test_calc.py -q::tests/test_calc.py::test_add",
+      "/root/opencollab-venv/bin/python -m pytest tests/test_calc.py -q::tests/test_calc.py::test_sub",
+      "/root/opencollab-venv/bin/python -m pytest tests/test_calc.py -q::tests/test_calc.py::test_mul",
+      "/root/opencollab-venv/bin/python -m pytest tests/test_calc.py -q::tests/test_calc.py::test_div"
+    ],
+    "total_tokens": 300
+  },
+  {
+    "scenario": "true_stagnation_1_1_1",
+    "delivery_ok": false,
+    "repair_stop_reason": "rounds_without_observable_progress",
+    "repair_rounds_executed": 2,
+    "observable_progress_per_round": [
+      false,
+      false
+    ],
+    "stagnant_counts_per_round": [
+      1,
+      2
+    ],
+    "final_progress_markers": [
+      "/root/opencollab-venv/bin/python -m pytest tests/test_calc.py -q::tests/test_calc.py::test_add"
+    ],
+    "total_tokens": 225
+  },
+  {
+    "scenario": "oscillation_add_vs_sub",
+    "delivery_ok": false,
+    "repair_stop_reason": "rounds_without_observable_progress",
+    "repair_rounds_executed": 2,
+    "observable_progress_per_round": [
+      false,
+      false
+    ],
+    "stagnant_counts_per_round": [
+      1,
+      2
+    ],
+    "final_progress_markers": [
+      "/root/opencollab-venv/bin/python -m pytest tests/test_calc.py -q::tests/test_calc.py::test_add"
+    ],
+    "total_tokens": 225
+  }
+]

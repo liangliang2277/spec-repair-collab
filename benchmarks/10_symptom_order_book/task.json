@@ -1,0 +1,7 @@
+{
+  "task_id": "10_symptom_order_book",
+  "title": "Symptom-Only Issue: Limit Order Book Matching & Self-Trade Prevention",
+  "difficulty": "hard-symptom",
+  "spec": "GitHub Issue #219: Traders reported that crossing buy/sell limit orders sometimes execute at the incoming taker's price instead of the resting maker's price. Please audit the entire `orderbook/` package against `SPEC.md` and module docstrings, and fix all matching, priority, cancellation, and risk invariants.",
+  "check_command": "python -m pytest tests/ -q"
+}

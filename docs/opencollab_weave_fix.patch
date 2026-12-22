@@ -1,0 +1,220 @@
+﻿From 74319d1243538882eca98246df4f0a220620fa15 Mon Sep 17 00:00:00 2001
+From: liangliang121212 <lzhixin27@163.com>
+Date: Mon, 21 Dec 2026 19:40:31 +0800
+Subject: [PATCH] fix(weave): track pytest node-level progress markers with
+ oscillation guard
+
+---
+ .../builtin_workflows/weave/__init__.py       |  20 ++-
+ .../builtin_workflows/weave/_execution.py     |  22 ++++
+ tests/workflows/test_weave_execution.py       | 116 ++++++++++++++++++
+ 3 files changed, 156 insertions(+), 2 deletions(-)
+
+diff --git a/opencollab/builtin_workflows/weave/__init__.py b/opencollab/builtin_workflows/weave/__init__.py
+index 9c947fde..970b70c6 100644
+--- a/opencollab/builtin_workflows/weave/__init__.py
++++ b/opencollab/builtin_workflows/weave/__init__.py
+@@ -229,6 +229,18 @@ class WeaveAdapter:
+                      seconds: float | None) -> WeaveCheck:
+         report = await _verify_commands(ctx, self.check_commands, seconds)
+         rows = report["checks"]
++        markers: list[str] = []
++        seen_markers: set[str] = set()
++        for row in rows:
++            if row["ok"] and row["command"] not in seen_markers:
++                seen_markers.add(row["command"])
++                markers.append(row["command"])
++            if row["executed"]:
++                for node in row.get("passed_nodes", ()):
++                    marker = f"{row['command']}::{node}"
++                    if marker not in seen_markers:
++                        seen_markers.add(marker)
++                        markers.append(marker)
+         return WeaveCheck(
+             report["ok"], report["executed"], report,
+             tuple(row["command"] for row in rows if row["executed"] and not row["ok"] and (
+@@ -236,11 +248,15 @@ class WeaveAdapter:
+                     row.get("exit_code") != 5 or not row.get("test_records")
+                 ))
+             )),
+-            tuple(row["command"] for row in rows if row["ok"]),
++            tuple(markers),
+         )
+ 
+     def improved(self, before: WeaveCheck, after: WeaveCheck) -> bool:
+-        return after.passed or bool(set(after.progress_markers) - set(before.progress_markers))
++        if after.passed:
++            return True
++        before_markers = set(before.progress_markers)
++        after_markers = set(after.progress_markers)
++        return bool(after_markers - before_markers) and len(after_markers) > len(before_markers)
+ 
+     def save_state(self, data: dict[str, Any]) -> None:
+         pass
+diff --git a/opencollab/builtin_workflows/weave/_execution.py b/opencollab/builtin_workflows/weave/_execution.py
+index 87d234f7..2611210a 100644
+--- a/opencollab/builtin_workflows/weave/_execution.py
++++ b/opencollab/builtin_workflows/weave/_execution.py
+@@ -306,6 +306,23 @@ def _verification_mode(command: str) -> bool:
+         or token.startswith("--collect-only=") for tokens in segments for token in tokens
+     )
+ 
++def _passed_pytest_nodes(output: str) -> tuple[str, ...]:
++    """Extract unique passing pytest node IDs from `-rap` summary lines."""
++    nodes: list[str] = []
++    seen: set[str] = set()
++    for raw_line in output.splitlines():
++        line = raw_line.strip()
++        if not line.startswith("PASSED "):
++            continue
++        node = line.removeprefix("PASSED ").strip()
++        if " - " in node:
++            node = node.split(" - ", 1)[0].strip()
++        if node and node not in seen:
++            seen.add(node)
++            nodes.append(node)
++    return tuple(nodes)
++
++
+ async def _verify_commands(ctx: Any, commands: Sequence[Any], seconds: float | None) -> dict[str, Any]:
+     deadline = math.inf if seconds is None else time.monotonic() + seconds
+     checks = []
+@@ -334,6 +351,11 @@ async def _verify_commands(ctx: Any, commands: Sequence[Any], seconds: float | N
+             if records:
+                 row["ok"] = completed and all(record.get("verified") is True for record in records)
+             requires_test_evidence = tool.requires_test_evidence(command)
++            if records and requires_test_evidence and not truncated and not getattr(result, "timed_out", False):
++                combined_output = result.stdout + ("\n" + result.stderr if result.stderr else "")
++                passed_nodes = _passed_pytest_nodes(combined_output)
++                if passed_nodes:
++                    row["passed_nodes"] = list(passed_nodes)
+             if not records and (expected is None or requires_test_evidence):
+                 row["reason"] = ("pytest command requires per-target test evidence from a supported invocation"
+                                  if requires_test_evidence else
+diff --git a/tests/workflows/test_weave_execution.py b/tests/workflows/test_weave_execution.py
+index e0080558..9b59f64e 100644
+--- a/tests/workflows/test_weave_execution.py
++++ b/tests/workflows/test_weave_execution.py
+@@ -866,3 +866,119 @@ async def test_cancelled_writer_settles_before_return_without_later_group_or_che
+         if not running.done():
+             running.cancel()
+         await asyncio.gather(running, return_exceptions=True)
++
++
++async def test_pytest_node_level_progress_allows_incremental_repair_to_complete(tmp_path):
++    (tmp_path / "test_calc.py").write_text(
++        "from calc import a, b, c, d\n"
++        "def test_a(): assert a() == 1\n"
++        "def test_b(): assert b() == 2\n"
++        "def test_c(): assert c() == 3\n"
++        "def test_d(): assert d() == 4\n",
++        encoding="utf-8",
++    )
++    revisions = [
++        "a=lambda:1\nb=lambda:0\nc=lambda:0\nd=lambda:0\n",
++        "a=lambda:1\nb=lambda:2\nc=lambda:0\nd=lambda:0\n",
++        "a=lambda:1\nb=lambda:2\nc=lambda:3\nd=lambda:0\n",
++        "a=lambda:1\nb=lambda:2\nc=lambda:3\nd=lambda:4\n",
++    ]
++
++    class SequenceModel:
++        def __init__(self):
++            self.idx = -1
++
++        async def complete(self, messages, tools=None, **kwargs):
++            if any(m["role"] == "tool" for m in messages):
++                return LLMResponse(content="saved", usage=Usage(4, 2), finish_reason="stop")
++            self.idx += 1
++            return LLMResponse(tool_calls=[{
++                "id": f"w-{self.idx}", "type": "function", "function": {
++                    "name": "file_write", "arguments": json.dumps({
++                        "path": "calc.py", "mode": "create", "overwrite": True,
++                        "content": revisions[min(self.idx, len(revisions) - 1)],
++                    }),
++                },
++            }], usage=Usage(4, 2), finish_reason="tool_calls")
++
++    cmd = f"{shlex.quote(sys.executable)} -B -m pytest -p no:cacheprovider test_calc.py -q"
++    adapter = WeaveAdapter(
++        check_commands=[cmd],
++        tools=list(builtin_tools("file_read", "file_write", headless=False)),
++    )
++
++    async def flow(ctx, _args):
++        return await run_weave(
++            ctx,
++            [WeaveGroup("calc", "implement calc.py")],
++            config=_config(max_repair_rounds=3, stagnant_round_limit=2),
++            adapter=adapter,
++        )
++
++    res = await _client(tmp_path).workflow(
++        flow, llm=SequenceModel(), budget=20_000, limit_mode="explicit", trace=False,
++    )
++    assert res.ok, res.reason
++    assert res.output["delivery_ok"] is True, (
++        res.output["repair_stop_reason"],
++        res.output["repair_rounds"],
++        res.output["verification"],
++    )
++    assert res.output["repair_stop_reason"] == "passed"
++    assert len(res.output["repair_rounds"]) == 3
++    assert [r["observable_progress"] for r in res.output["repair_rounds"]] == [True, True, True]
++
++
++async def test_pytest_oscillation_still_triggers_stagnant_stop(tmp_path):
++    (tmp_path / "test_calc.py").write_text(
++        "from calc import a, b\n"
++        "def test_a(): assert a() == 1\n"
++        "def test_b(): assert b() == 2\n",
++        encoding="utf-8",
++    )
++    revisions = [
++        "a=lambda:1\nb=lambda:0\n",
++        "a=lambda:0\nb=lambda:2\n",
++        "a=lambda:1\nb=lambda:0\n",
++        "a=lambda:0\nb=lambda:2\n",
++    ]
++
++    class SequenceModel:
++        def __init__(self):
++            self.idx = -1
++
++        async def complete(self, messages, tools=None, **kwargs):
++            if any(m["role"] == "tool" for m in messages):
++                return LLMResponse(content="saved", usage=Usage(4, 2), finish_reason="stop")
++            self.idx += 1
++            return LLMResponse(tool_calls=[{
++                "id": f"w-{self.idx}", "type": "function", "function": {
++                    "name": "file_write", "arguments": json.dumps({
++                        "path": "calc.py", "mode": "create", "overwrite": True,
++                        "content": revisions[min(self.idx, len(revisions) - 1)],
++                    }),
++                },
++            }], usage=Usage(4, 2), finish_reason="tool_calls")
++
++    cmd = f"{shlex.quote(sys.executable)} -B -m pytest -p no:cacheprovider test_calc.py -q"
++    adapter = WeaveAdapter(
++        check_commands=[cmd],
++        tools=list(builtin_tools("file_read", "file_write", headless=False)),
++    )
++
++    async def flow(ctx, _args):
++        return await run_weave(
++            ctx,
++            [WeaveGroup("calc", "implement calc.py")],
++            config=_config(max_repair_rounds=3, stagnant_round_limit=2),
++            adapter=adapter,
++        )
++
++    res = await _client(tmp_path).workflow(
++        flow, llm=SequenceModel(), budget=20_000, limit_mode="explicit", trace=False,
++    )
++    assert res.ok, res.reason
++    assert res.output["delivery_ok"] is False
++    assert res.output["repair_stop_reason"] == "rounds_without_observable_progress"
++    assert len(res.output["repair_rounds"]) == 2
++
+-- 
+2.55.0.windows.5
+

@@ -1,0 +1,28 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "spec-repair-collab"
+version = "0.1.0"
+description = "Spec-Driven Multi-Agent Code Repair & Adversarial Review workflow built on OpenCollab."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "opencollab>=0.9.6",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/spec_repair_collab"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+pythonpath = ["src", "."]
+testpaths = ["tests"]

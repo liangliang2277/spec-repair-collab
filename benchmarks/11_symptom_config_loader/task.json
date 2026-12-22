@@ -1,0 +1,7 @@
+{
+  "task_id": "11_symptom_config_loader",
+  "title": "Symptom-Only Issue: Hierarchical Config Merger & Secret Interpolator",
+  "difficulty": "hard-symptom",
+  "spec": "GitHub Issue #87: Merging layered config profiles overwrites nested dictionaries instead of deep-merging them. Please audit the `cfgloader/` package against `DESIGN.md` and docstrings, and fix all merging, `${VAR}` interpolation, cycle detection, and type-coercion bugs.",
+  "check_command": "python -m pytest tests/ -q"
+}

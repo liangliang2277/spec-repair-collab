@@ -1,0 +1,7 @@
+{
+  "task_id": "04_mini_orm_query",
+  "title": "In-Memory Relational Table Query Engine (Order, Group, Join)",
+  "difficulty": "medium",
+  "spec": "Fix all bugs in `query.py` implementing immutable `Table(name, rows)`:\n1. `where(predicate)` returns a new `Table` with matching rows (never mutates original rows).\n2. `order_by(column, descending=False, nulls_last=True)`: sorts rows by `column` without crashing on `None` values. When `nulls_last=True`, `None` values ALWAYS appear at the end regardless of `descending`. When `nulls_last=False`, `None` values ALWAYS appear at the start regardless of `descending`.\n3. `group_by_count(column)`: returns a dict mapping each distinct value (including `None`) to its row count.\n4. `inner_join(other, on)`: returns a new `Table(f'{self.name}_{other.name}', joined_rows)` joining rows where `left[on] == right[on]` and `left[on] is not None`. Non-key columns that collide between `self` and `other` MUST be preserved as `f'{self.name}.{col}'` and `f'{other.name}.{col}'` (instead of silently overwriting). The join key `on` stays unprefixed.",
+  "check_command": "python -m pytest tests/ -q"
+}

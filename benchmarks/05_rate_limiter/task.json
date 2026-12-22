@@ -1,0 +1,7 @@
+{
+  "task_id": "05_rate_limiter",
+  "title": "Token-Bucket Rate Limiter with Clock Skew & Wait Calculation",
+  "difficulty": "medium",
+  "spec": "Fix all bugs in `limiter.py` implementing `TokenBucketLimiter(capacity, refill_rate, clock)`:\n1. Constructor validates `capacity > 0` and `refill_rate > 0` (raise `ValueError` otherwise). Bucket starts full (`tokens = float(capacity)`).\n2. `allow(cost=1.0) -> bool`: validates `cost > 0` (raise `ValueError`). If `cost > capacity`, return `False` without consuming tokens. Refill tokens based on `max(0.0, now - last_refill) * refill_rate` (backward clock jumps MUST NOT subtract tokens or move `last_refill` backwards!), capped at `capacity`. If available tokens `>= cost`, subtract `cost` and return `True`; otherwise return `False`.\n3. `time_until_allowed(cost=1.0) -> float`: validates `cost > 0`. If `cost > capacity`, raise `ValueError('cost exceeds capacity')`. Refill first; if `tokens >= cost`, return `0.0`; otherwise return `(cost - tokens) / refill_rate`.",
+  "check_command": "python -m pytest tests/ -q"
+}

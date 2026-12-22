@@ -1,0 +1,7 @@
+{
+  "task_id": "06_dep_resolver",
+  "title": "Deterministic Package Dependency Resolver with Cycle & Conflict Detection",
+  "difficulty": "hard",
+  "spec": "Fix all bugs in `resolver.py` implementing `resolve(packages, roots) -> list[tuple[str, str]]`:\n- `packages` maps `name -> {version: {dep_name: required_version}}`.\n- `roots` is a dict `{name: version}` of requested root packages.\n1. Missing package or missing version raises `ResolutionError`.\n2. Diamond version conflict: if two dependency paths require different versions of the same package, raise `ConflictError(ResolutionError)`.\n3. Dependency cycles (including self-dependency `A -> A` or `A -> B -> A`) MUST raise `CycleError(ResolutionError)` (never `RecursionError`).\n4. Return a deterministic topological install order `[(name, version), ...]` where every dependency appears BEFORE any package that depends on it. Among ready packages (all dependencies satisfied), ALWAYS pick the lexicographically smallest package name first (Kahn's algorithm with a min-heap).",
+  "check_command": "python -m pytest tests/ -q"
+}

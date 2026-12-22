@@ -1,0 +1,7 @@
+{
+  "task_id": "12_url_ssrf_validator",
+  "title": "Under-Specified Security Issue: SSRF-Safe Outbound URL Validator & Normalizer",
+  "difficulty": "hard-underspecified",
+  "spec": "Security Issue #304: `validate_outbound_url(url, allowed_hosts)` in `urlguard.py` is vulnerable to SSRF and host-allowlist bypasses, and its normalization is inconsistent. Harden and fix `validate_outbound_url` so that only safe HTTP/HTTPS URLs targeting `allowed_hosts` (exact host match, case-insensitive, handling trailing FQDN dot) are accepted and returned in canonical normalized form (lowercase scheme & host, default ports `:80` for http and `:443` for https stripped, non-default valid ports `1..65535` preserved, `#fragment` stripped, empty path normalized to `/`), while rejecting credentials/userinfo, non-http(s) schemes, backslash tricks, whitespace/control characters, or private/loopback/link-local/unspecified IP literals (`ValueError`).",
+  "check_command": "python -m pytest tests/ -q"
+}

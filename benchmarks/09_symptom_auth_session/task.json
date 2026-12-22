@@ -1,0 +1,7 @@
+{
+  "task_id": "09_symptom_auth_session",
+  "title": "Symptom-Only Issue: Auth Token Refresh & Revocation Package",
+  "difficulty": "hard-symptom",
+  "spec": "GitHub Issue #142: Users reported that refreshing a session token sometimes succeeds even after the user's account was revoked. Please audit the entire `auth/` package against its module/method docstrings and `ARCHITECTURE.md`, and fix all security, expiration, or state-consistency bugs you find without breaking existing public APIs.",
+  "check_command": "python -m pytest tests/ -q"
+}

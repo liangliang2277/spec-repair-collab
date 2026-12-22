@@ -1,0 +1,7 @@
+{
+  "task_id": "13_csv_formula_exporter",
+  "title": "Under-Specified Security Issue: Spreadsheet Formula-Safe CSV Exporter",
+  "difficulty": "hard-underspecified",
+  "spec": "Security Issue #411: `export_safe_csv(headers, rows)` in `csvsafe.py` fails to neutralize CSV/Excel formula injection payloads (including leading whitespace/tab/CR tricks before `=`, `+`, `-`, `@`) while accidentally corrupting legitimate negative numeric values (such as `-42`, `-3.14`, `-1.5e-3`), and produces malformed RFC 4180 output when cells contain quotes, commas, or embedded newlines.",
+  "check_command": "python -m pytest tests/ -q"
+}
