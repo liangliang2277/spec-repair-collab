@@ -165,17 +165,23 @@ python scripts/live_weave_before_after.py --repeats 3
 1. **预算截断现象**：在部分样本中（如 [`11_symptom_config_loader__A2_budget_plus_doc__r2/workflow_output.json`](results/traces/ablation_v1_to_v2/11_symptom_config_loader__A2_budget_plus_doc__r2/workflow_output.json)），`coder` 在步数未满时即触发 OpenCollab 的保守输入预留机制而提前停止（`status="stopped"`，`reason="budget exhausted before model call..."`）。
 2. **空评审放行缺陷及修复**：这 23 份旧归档中 `review` 均为 `null`，而旧版 `_approved()` 在可见测试通过时默认放行了空评审（且 `A3` 的 6 次运行中只有 4 次实际调用了 `python_probe`）。随后我们修改了代码：必须拿到明确的 `APPROVE` 才算交付成功，并补充了离线回归测试与 4.2.1 节的在线复测。
 
-### 4.2.1 修复空评审放行与评审预算后的在线复测（3 任务，全量归档）
+### 4.2.1 修复空评审放行与评审预算后的在线复测（6 任务 × 3 次重复，共 18 次全量归档）
 
-在修复 `_approved()` 拒绝 `review is None` 的基础上，我们进一步精简了 Reviewer 提示词（不再重复注入完整诊断全文）、改为每轮评审独立创建 `python_probe` 实例（真正做到**每轮最多 2 次探针配额**），并将 `v2` 的 `reviewer_share` 提高至 `0.85`。随后在 `deepseek-chat`（`budget=260000`）上对 3 个代表性任务各运行 1 次（原始记录见 [`results/post_fix_review_verification.json`](results/post_fix_review_verification.json)，完整 trace 归档于 [`results/traces/post_fix_review_verification/`](results/traces/post_fix_review_verification/)）：
+在修复 `_approved()` 拒绝 `review is None` 的基础上，我们进一步精简了 Reviewer 提示词（不再重复注入完整诊断全文）、改为每轮评审独立创建 `python_probe` 实例（每轮最多 2 次探针配额），并将 `v2` 的 `reviewer_share` 提高至 `0.85`。随后在 `deepseek-chat`（`budget=260000`）上选取 6 个代表性任务各重复运行 3 次（共 18 次；原始记录见 [`results/post_fix_6tasks_3repeats.json`](results/post_fix_6tasks_3repeats.json)，完整 trace 归档于 [`results/traces/post_fix_6tasks_3repeats/`](results/traces/post_fix_6tasks_3repeats/)；早期 3 任务单次冒烟见 [`results/post_fix_review_verification.json`](results/post_fix_review_verification.json)）：
 
-| 任务 | Visible / Held-out | `review_verdict` | `delivery_ok` | `readonly_integrity_ok` | Tokens |
-| --- | --- | --- | --- | --- | ---: |
-| `01_interval_scheduler` | True / True (4/4) | **`APPROVE`** | **`True`** | `True` | 69,145 |
-| `10_symptom_order_book` | True / True (3/3) | **`APPROVE`** | **`True`** | `True` | 188,822 |
-| `11_symptom_config_loader` | True / True (3/3) | **`APPROVE`** | **`True`** | `True` | 176,531 |
+| 任务 | Visible Pass | Held-out Pass | `APPROVE` / `delivery_ok` | `readonly_integrity_ok` | 平均耗时 (s) | 平均 Tokens |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `01_interval_scheduler` | 3/3 | 3/3 | **3/3** | 3/3 | 36.4 | 98,676 |
+| `03_expr_evaluator` | 3/3 | 2/3 | **2/3** | 3/3 | 53.9 | 167,310 |
+| `07_multi_file_billing_ledger` | 3/3 | 3/3 | **3/3** | 3/3 | 50.0 | 174,991 |
+| `10_symptom_order_book` | 3/3 | 3/3 | **3/3** | 3/3 | 60.6 | 177,034 |
+| `11_symptom_config_loader` | 3/3 | 2/3 | **1/3** | 3/3 | 72.0 | 234,019 |
+| `12_url_ssrf_validator` | 3/3 | 3/3 | **3/3** | 3/3 | 65.4 | 170,512 |
+| **合计 / 均值** | **18/18 (100%)** | **16/18 (88.9%)** | **15/18 (83.3%)** | **18/18 (100%)** | **56.38 ± 14.98** | **170,424 ± 53,340** |
 
-3 个任务（含 2 个多文件任务）均在预算内完成了评审并输出 `APPROVE`，`delivery_ok` 为 3/3，工作区前后摘要校验也全部通过（注：该组为 3 任务 × 1 次重复的定向复测，实际交付结果以归档 `workflow_output.json` 中的 `delivery_ok` 为准）。
+复测结果说明：
+- **门禁精确率**：在所有拿到明确 `APPROVE` 并放行（`delivery_ok=True`）的 15 次运行中，隐藏测试通过率为 **15/15 (100%)**；2 次隐藏测试未通过的样本（`03_expr_evaluator` r2 与 `11_symptom_config_loader` r1）均被拦截（`delivery_ok=False`），没有出现空评审误放行。
+- **剩余瓶颈**：`11_symptom_config_loader` r3 虽通过了隐藏测试，但在耗尽 `260k` 总预算（256,976 tokens）前未能完成评审输出，被保守判为未交付。这说明在复杂多文件任务上，严格评审门禁与总预算上限之间仍存在明显的成本—召回权衡。
 
 ### 4.3 与 `Single2` 的比较
 本次实验观察到以下成本与效果权衡：
@@ -193,13 +199,13 @@ python scripts/live_weave_before_after.py --repeats 3
   2. 但 `opencollab/builtin_workflows/weave/__init__.py` 的 `WeaveAdapter.verify()` 在构造 `WeaveCheck.progress_markers` 时仅写了：
      `tuple(row["command"] for row in rows if row["ok"])`
   3. 这导致当用户按官方推荐传入单条 pytest 命令（如 `"python -m pytest tests/ -q"`）时，只要命令内还有 1 个测试未通过，`row["ok"]` 即为 `False`，`progress_markers` 恒为空元组 `()`。`WeaveAdapter.improved(before, after)` 在每一轮部分修复后均返回 `False`，触发默认 `stagnant_round_limit=2` 在第 2 轮结束后以 `rounds_without_observable_progress` **提前中止修复循环**，使 `max_repair_rounds=3`（或更高配置）无法发挥作用。
-- **完整 Issue 提交文本与复现证据**：见 [`docs/ISSUE_DRAFT.md`](docs/ISSUE_DRAFT.md)。
+- **上游 Issue 与复现证据**：已提交至 [RISE-X-Lab/OpenCollab#294](https://github.com/RISE-X-Lab/OpenCollab/issues/294)（本地草稿见 [`docs/ISSUE_DRAFT.md`](docs/ISSUE_DRAFT.md)）。
 
 ---
 
 ## 6. 框架改进实践与前后对比（离线确定性 + 在线 DeepSeek 双重验证）
 
-我们在本地 OpenCollab 仓库的独立分支 `fix/weave-pytest-node-progress` 上完成了修复（补丁副本见 [`docs/opencollab_weave_fix.patch`](docs/opencollab_weave_fix.patch)），并额外处理了**“修 A 破 B / 修 B 破 A”震荡绕过停滞检测**的二阶边界情况：
+我们在本地 OpenCollab 仓库的独立分支 `fix/weave-pytest-node-progress` 上完成了修复并已提交上游 PR（[RISE-X-Lab/OpenCollab#295](https://github.com/RISE-X-Lab/OpenCollab/pull/295)，补丁副本见 [`docs/opencollab_weave_fix.patch`](docs/opencollab_weave_fix.patch)），同时额外处理了**“修 A 破 B / 修 B 破 A”震荡绕过停滞检测**的二阶边界情况：
 
 1. **提取 pytest 节点级进展标记**：在 `_verify_commands` 中（当命令正常执行、未超时且输出未截断时）从 `-rap` 输出提取唯一通过节点 `row["passed_nodes"]`，并在 `WeaveAdapter.verify()` 中生成 `f"{command}::{node}"` 粒度的 `progress_markers`。
 2. **防震荡严格基数守卫**：在 `WeaveAdapter.improved(before, after)` 中要求 `bool(after_markers - before_markers) and len(after_markers) > len(before_markers)`，确保只有**净通过节点数严格增长**才重置停滞计数。

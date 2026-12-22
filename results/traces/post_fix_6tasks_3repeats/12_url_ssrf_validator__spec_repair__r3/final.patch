@@ -1,0 +1,221 @@
+diff --git a/urlguard.py b/urlguard.py
+index 9b257ac..128ad2e 100755
+--- a/urlguard.py
++++ b/urlguard.py
+@@ -1,14 +1,202 @@
+-"""Outbound URL validator and canonicalizer."""
+-
+-from __future__ import annotations
+-
+-
+-def validate_outbound_url(url: str, allowed_hosts: set[str]) -> str:
+-    if not url.startswith(("http://", "https://")):
+-        raise ValueError("Only http and https are allowed")
+-    scheme, rest = url.split("://", 1)
+-    host_port, _, path = rest.partition("/")
+-    host = host_port.split(":")[0].lower()
+-    if host not in {h.lower() for h in allowed_hosts}:
+-        raise ValueError(f"Host not allowed: {host}")
+-    return f"{scheme}://{host_port}/{path}"
++"""Outbound URL validator and canonicalizer.
++
++``validate_outbound_url`` accepts only safe ``http``/``https`` URLs whose host
++is an exact (case-insensitive, trailing-FQDN-dot-insensitive) member of the
++caller supplied allowlist, and returns the URL in canonical form:
++
++* lowercase scheme and host,
++* default port (``:80`` for http, ``:443`` for https) stripped, non-default
++  ports in ``1..65535`` preserved,
++* ``#fragment`` removed,
++* empty path normalized to ``/``.
++
++Everything else (credentials/userinfo, non-http(s) schemes, backslash tricks,
++whitespace/control characters, private/loopback/link-local/unspecified IP
++literals, obfuscated numeric hosts) is rejected with ``ValueError``.
++
++The function is purely syntactic: it performs no DNS resolution, no network
++access and never mutates its arguments.
++"""
++
++from __future__ import annotations
++
++import ipaddress
++import unicodedata
++from urllib.parse import urlsplit
++
++_ALLOWED_SCHEMES = {"http", "https"}
++_DEFAULT_PORTS = {"http": 80, "https": 443}
++
++# Characters that may appear in a hostname label (letters, digits, hyphen).
++_LABEL_CHARS = frozenset(
++    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-"
++)
++_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
++
++
++def _has_unsafe_characters(url: str) -> bool:
++    """Return True if *url* contains whitespace or control characters."""
++    for char in url:
++        code = ord(char)
++        if code < 0x20 or code == 0x7F:
++            return True
++        if unicodedata.category(char) in {"Cc", "Cf", "Zs", "Zl", "Zp"}:
++            return True
++    return False
++
++
++def _parse_ip(host: str):
++    """Return an ``ipaddress`` object if *host* is an IP literal, else None."""
++    candidate = host
++    if candidate.startswith("[") and candidate.endswith("]"):
++        candidate = candidate[1:-1]
++    try:
++        return ipaddress.ip_address(candidate)
++    except ValueError:
++        return None
++
++
++def _is_unsafe_ip(ip) -> bool:
++    return bool(
++        ip.is_private
++        or ip.is_loopback
++        or ip.is_link_local
++        or ip.is_unspecified
++        or ip.is_reserved
++        or ip.is_multicast
++    )
++
++
++def _looks_numeric(label: str) -> bool:
++    """True for labels that are decimal/octal/hex numeric (obfuscated IPv4)."""
++    if not label:
++        return False
++    if label.isdigit():
++        return True
++    if label[:2].lower() == "0x" and len(label) > 2:
++        return all(c in _HEX_CHARS for c in label[2:])
++    return False
++
++
++def _validate_host_labels(host: str) -> None:
++    """Reject hosts that are not made of conservative hostname labels."""
++    if not host or host == ".":
++        raise ValueError("URL has no host")
++    if host.startswith(".") or host.endswith(".."):
++        raise ValueError(f"Invalid host: {host!r}")
++    for label in host.split("."):
++        if not label:
++            raise ValueError(f"Invalid host: {host!r}")
++        if not set(label) <= _LABEL_CHARS:
++            raise ValueError(f"Invalid host: {host!r}")
++        if label.startswith("-") or label.endswith("-"):
++            raise ValueError(f"Invalid host: {host!r}")
++        if _looks_numeric(label):
++            # Numeric labels are only legitimate as part of a canonical dotted
++            # quad, which is handled by the IP-literal path; anything else is
++            # an obfuscated/encoded address form.
++            raise ValueError(f"Invalid host: {host!r}")
++
++
++def _normalize_host(raw_host: str) -> str:
++    """Validate and canonicalize a host (already lowercased by urlsplit)."""
++    host = raw_host.strip()
++    if not host:
++        raise ValueError("URL has no host")
++
++    if ":" in host:  # IPv6 literal (brackets already stripped by urlsplit)
++        ip = _parse_ip(host)
++        if ip is None or ip.version != 6:
++            raise ValueError(f"Invalid host: {raw_host!r}")
++        if _is_unsafe_ip(ip):
++            raise ValueError(f"Host is not a public address: {raw_host!r}")
++        return f"[{ip.compressed}]"
++
++    # Strip a single trailing FQDN dot, then lowercase.
++    if host.endswith("."):
++        host = host[:-1]
++    host = host.lower()
++    if not host or host == ".":
++        raise ValueError(f"Invalid host: {raw_host!r}")
++
++    ip = _parse_ip(host)
++    if ip is not None:
++        if _is_unsafe_ip(ip):
++            raise ValueError(f"Host is not a public address: {raw_host!r}")
++        return str(ip)
++
++    _validate_host_labels(host)
++    return host
++
++
++def _has_empty_port(netloc: str) -> bool:
++    """True when the authority ends with a bare ``:`` (e.g. ``host:/path``)."""
++    if netloc.endswith(":"):
++        return True
++    # IPv6 literals: ``[::1]:`` -> empty port after the closing bracket.
++    if netloc.startswith("[") and "]:" in netloc:
++        return netloc.endswith("]:")
++    return False
++
++
++def _normalize_allowlist(allowed_hosts) -> set[str]:
++    normalized = set()
++    for entry in allowed_hosts or ():
++        if not isinstance(entry, str):
++            continue
++        candidate = entry.strip().lower()
++        if candidate.startswith("[") and candidate.endswith("]"):
++            candidate = candidate[1:-1]
++        if candidate.endswith("."):
++            candidate = candidate[:-1]
++        if candidate:
++            normalized.add(candidate)
++    return normalized
++
++
++def validate_outbound_url(url: str, allowed_hosts: set[str]) -> str:
++    """Validate *url* and return it in canonical form, or raise ``ValueError``."""
++    if not isinstance(url, str) or not url:
++        raise ValueError("URL must be a non-empty string")
++    if _has_unsafe_characters(url):
++        raise ValueError("URL contains whitespace or control characters")
++    if "\\" in url:
++        raise ValueError("URL contains a backslash")
++
++    parts = urlsplit(url)
++
++    scheme = parts.scheme.lower()
++    if scheme not in _ALLOWED_SCHEMES:
++        raise ValueError("Only http and https are allowed")
++
++    if parts.username is not None or parts.password is not None or "@" in parts.netloc:
++        raise ValueError("URL must not contain credentials")
++
++    raw_host = parts.hostname
++    if not raw_host:
++        raise ValueError("URL has no host")
++
++    host = _normalize_host(raw_host)
++
++    try:
++        port = parts.port
++    except ValueError as exc:  # malformed / out-of-range port text
++        raise ValueError(f"Invalid port in URL: {exc}") from exc
++    if port is not None and not (1 <= port <= 65535):
++        raise ValueError(f"Invalid port: {port}")
++    if _has_empty_port(parts.netloc):
++        raise ValueError("URL has an empty port")
++
++    allowed = _normalize_allowlist(allowed_hosts)
++    compare_host = host[1:-1] if host.startswith("[") and host.endswith("]") else host
++    if compare_host not in allowed:
++        raise ValueError(f"Host not allowed: {host}")
++
++    port_part = ""
++    if port is not None and port != _DEFAULT_PORTS[scheme]:
++        port_part = f":{port}"
++
++    path = parts.path or "/"
++    query_part = f"?{parts.query}" if parts.query else ""
++
++    return f"{scheme}://{host}{port_part}{path}{query_part}"

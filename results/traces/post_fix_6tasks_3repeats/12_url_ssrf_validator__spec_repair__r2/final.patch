@@ -1,0 +1,185 @@
+diff --git a/urlguard.py b/urlguard.py
+index 9b257ac..e816d52 100755
+--- a/urlguard.py
++++ b/urlguard.py
+@@ -1,14 +1,166 @@
+-"""Outbound URL validator and canonicalizer."""
+-
+-from __future__ import annotations
+-
+-
+-def validate_outbound_url(url: str, allowed_hosts: set[str]) -> str:
+-    if not url.startswith(("http://", "https://")):
+-        raise ValueError("Only http and https are allowed")
+-    scheme, rest = url.split("://", 1)
+-    host_port, _, path = rest.partition("/")
+-    host = host_port.split(":")[0].lower()
+-    if host not in {h.lower() for h in allowed_hosts}:
+-        raise ValueError(f"Host not allowed: {host}")
+-    return f"{scheme}://{host_port}/{path}"
++"""Outbound URL validator and canonicalizer.
++
++``validate_outbound_url`` is a cheap, purely syntactic gate: it never performs
++DNS resolution or any network I/O.  Callers must still pin the resolved IP
++address at connect time (and re-check it) to fully defend against DNS
++rebinding.
++"""
++
++from __future__ import annotations
++
++import ipaddress
++import re
++from urllib.parse import urlsplit
++
++__all__ = ["validate_outbound_url"]
++
++_ALLOWED_SCHEMES = {"http": 80, "https": 443}
++
++# Hostnames: dot-separated labels of letters/digits/hyphen (plus underscore,
++# which shows up in the wild for internal names).  No empty labels, no leading
++# or trailing hyphen inside a label.
++_LABEL_RE = re.compile(r"^[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?$")
++
++# Numeric-only "hosts" (e.g. ``2130706433``, ``0x7f.1``, ``0177.0.0.1``) are
++# accepted by many resolvers as IPv4 spellings but are not valid DNS names.
++_NUMERIC_HOST_RE = re.compile(
++    r"^(?:0[xX][0-9a-fA-F]+|[0-9]+)(?:\.(?:0[xX][0-9a-fA-F]+|[0-9]+))*$"
++)
++
++
++def _reject(message: str) -> ValueError:
++    return ValueError(message)
++
++
++def _check_characters(url: str) -> None:
++    """Reject whitespace, control characters, backslashes and non-ASCII."""
++    for ch in url:
++        code = ord(ch)
++        if code < 0x21 or code == 0x7F or 0x80 <= code <= 0x9F:
++            # C0 controls, space, DEL and C1 controls.
++            raise _reject("URL contains whitespace or control characters")
++        if ch.isspace():
++            # Unicode whitespace (NBSP, line/paragraph separators, ...).
++            raise _reject("URL contains whitespace or control characters")
++        if ch == "\\":
++            raise _reject("URL must not contain backslashes")
++        if code > 0x7E:
++            raise _reject("URL must be printable ASCII")
++
++
++def _normalize_host(host: str) -> str:
++    """Lowercase a host, drop one trailing FQDN dot and validate its shape."""
++    if not isinstance(host, str):
++        raise _reject("Host must be a string")
++    host = host.strip().lower()
++    if not host:
++        raise _reject("URL has no host")
++    if host.endswith("."):
++        host = host[:-1]
++    if not host or host.startswith(".") or host.endswith(".") or ".." in host:
++        raise _reject(f"Invalid host: {host!r}")
++    return host
++
++
++def _is_ip_literal(host: str) -> bool:
++    """True when ``host`` looks like an IP literal (incl. odd IPv4 spellings)."""
++    if ":" in host:
++        return True
++    return bool(_NUMERIC_HOST_RE.match(host))
++
++
++def _check_ip_literal(host: str) -> None:
++    """Reject non-global IP literals (private, loopback, link-local, ...)."""
++    candidate = host
++    if "%" in candidate:  # IPv6 zone id, e.g. fe80::1%eth0
++        candidate = candidate.split("%", 1)[0]
++    try:
++        addr = ipaddress.ip_address(candidate)
++    except ValueError:
++        # Not parseable by ``ipaddress`` but still numeric-only: resolvers may
++        # interpret it as an IPv4 address, so refuse it outright.
++        raise _reject(f"Invalid IP literal: {host!r}") from None
++    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
++        addr = addr.ipv4_mapped
++    if not addr.is_global:
++        raise _reject(f"IP literal is not globally routable: {host!r}")
++
++
++def _check_host_syntax(host: str) -> None:
++    if _is_ip_literal(host):
++        _check_ip_literal(host)
++        return
++    labels = host.split(".")
++    if len(host) > 253 or any(len(label) > 63 for label in labels):
++        raise _reject(f"Invalid host: {host!r}")
++    for label in labels:
++        if not _LABEL_RE.match(label):
++            raise _reject(f"Invalid host: {host!r}")
++
++
++def _normalize_allowed_hosts(allowed_hosts: set[str]) -> set[str]:
++    if allowed_hosts is None:
++        raise _reject("allowed_hosts must be a set of host names")
++    normalized: set[str] = set()
++    for entry in allowed_hosts:
++        if not isinstance(entry, str):
++            raise _reject("allowed_hosts entries must be strings")
++        normalized.add(_normalize_host(entry))
++    return normalized
++
++
++def validate_outbound_url(url: str, allowed_hosts: set[str]) -> str:
++    """Validate ``url`` and return it in canonical normalized form.
++
++    Only ``http``/``https`` URLs whose host exactly matches (case-insensitively,
++    ignoring a trailing FQDN dot) an entry of ``allowed_hosts`` are accepted.
++    Credentials, backslashes, whitespace/control characters, non-http(s)
++    schemes and non-global IP literals raise :class:`ValueError`.
++
++    The returned URL has a lowercase scheme and host, default ports stripped,
++    non-default ports preserved, the fragment removed and an empty path
++    normalized to ``/``.  The query string is preserved verbatim.
++    """
++    if not isinstance(url, str):
++        raise _reject("URL must be a string")
++    _check_characters(url)
++
++    parts = urlsplit(url)
++
++    scheme = parts.scheme.lower()
++    if scheme not in _ALLOWED_SCHEMES:
++        raise _reject("Only http and https are allowed")
++
++    # Reject userinfo before touching the host: ``allowed@evil.org`` and
++    # ``user:pass@allowed`` must both fail.
++    if "@" in parts.netloc or parts.username is not None or parts.password is not None:
++        raise _reject("URL must not contain credentials")
++
++    hostname = parts.hostname
++    if not hostname:
++        raise _reject("URL has no host")
++
++    # ``parts.port`` raises ValueError for non-numeric or out-of-range ports.
++    port = parts.port
++    if port is not None and not 1 <= port <= 65535:
++        raise _reject("Port out of range")
++    # An explicitly empty port (``host:``) is rejected.
++    if parts.netloc.endswith(":"):
++        raise _reject("Empty port")
++
++    host = _normalize_host(hostname)
++    _check_host_syntax(host)
++
++    if host not in _normalize_allowed_hosts(allowed_hosts):
++        raise _reject(f"Host not allowed: {host}")
++
++    if ":" in host:  # IPv6 literal -> re-emit in canonical bracketed form
++        host = f"[{host}]"
++
++    default_port = _ALLOWED_SCHEMES[scheme]
++    authority = host if port in (None, default_port) else f"{host}:{port}"
++
++    path = parts.path or "/"
++    query = f"?{parts.query}" if parts.query else ""
++
++    return f"{scheme}://{authority}{path}{query}"

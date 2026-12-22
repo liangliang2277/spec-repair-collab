@@ -1,0 +1,142 @@
+diff --git a/urlguard.py b/urlguard.py
+index 9b257ac..ab923b3 100755
+--- a/urlguard.py
++++ b/urlguard.py
+@@ -1,14 +1,123 @@
+-"""Outbound URL validator and canonicalizer."""
+-
+-from __future__ import annotations
+-
+-
+-def validate_outbound_url(url: str, allowed_hosts: set[str]) -> str:
+-    if not url.startswith(("http://", "https://")):
+-        raise ValueError("Only http and https are allowed")
+-    scheme, rest = url.split("://", 1)
+-    host_port, _, path = rest.partition("/")
+-    host = host_port.split(":")[0].lower()
+-    if host not in {h.lower() for h in allowed_hosts}:
+-        raise ValueError(f"Host not allowed: {host}")
+-    return f"{scheme}://{host_port}/{path}"
++"""Outbound URL validator and canonicalizer.
++
++``validate_outbound_url`` accepts only safe ``http``/``https`` URLs whose host
++is an exact (case-insensitive, trailing-FQDN-dot-insensitive) member of the
++caller supplied allowlist, and returns the URL in canonical normalized form.
++Every rejection is signalled with :class:`ValueError`.
++"""
++
++from __future__ import annotations
++
++import ipaddress
++from urllib.parse import urlsplit
++
++_ALLOWED_SCHEMES = frozenset({"http", "https"})
++_DEFAULT_PORTS = {"http": 80, "https": 443}
++
++
++def _normalize_host(host: str) -> str:
++    """Lowercase a host and drop a single trailing FQDN dot."""
++    host = host.strip().lower()
++    if host.endswith("."):
++        host = host[:-1]
++    return host
++
++
++def _reject_unsafe_characters(url: str) -> None:
++    """Reject whitespace, control characters and backslashes anywhere."""
++    for ch in url:
++        code = ord(ch)
++        if ch.isspace() or code < 0x20 or 0x7F <= code <= 0x9F:
++            raise ValueError("URL must not contain whitespace or control characters")
++        if ch == "\\":
++            raise ValueError("URL must not contain backslashes")
++
++
++def _has_empty_port(netloc: str) -> bool:
++    """Return True when ``netloc`` ends with an explicit but empty port."""
++    hostport = netloc.rpartition("@")[2]
++    if hostport.startswith("["):
++        # Bracketed IPv6 literal: the port, if any, follows the closing bracket.
++        _, sep, tail = hostport.partition("]")
++        return sep == "]" and tail == ":"
++    return hostport.endswith(":")
++
++
++def _reject_unsafe_ip_literal(host: str) -> None:
++    """Reject private/loopback/link-local/unspecified/reserved/multicast IPs."""
++    try:
++        addr = ipaddress.ip_address(host)
++    except ValueError:
++        return  # not an IP literal: nothing to check here
++    candidates = [addr]
++    mapped = getattr(addr, "ipv4_mapped", None)
++    if mapped is not None:
++        candidates.append(mapped)
++    for candidate in candidates:
++        if (
++            candidate.is_private
++            or candidate.is_loopback
++            or candidate.is_link_local
++            or candidate.is_unspecified
++            or candidate.is_reserved
++            or candidate.is_multicast
++        ):
++            raise ValueError(f"IP literal host not allowed: {host}")
++
++
++def validate_outbound_url(url: str, allowed_hosts: set[str]) -> str:
++    """Validate ``url`` against ``allowed_hosts`` and return it canonicalized.
++
++    Canonical form: lowercase scheme and host, default port (``:80`` for http,
++    ``:443`` for https) stripped, non-default ports preserved, ``#fragment``
++    dropped, empty path normalized to ``/`` and the query string preserved.
++    """
++    if not isinstance(url, str):
++        raise ValueError("URL must be a string")
++    if not url:
++        raise ValueError("URL must not be empty")
++
++    _reject_unsafe_characters(url)
++
++    parts = urlsplit(url)
++
++    scheme = parts.scheme.lower()
++    if scheme not in _ALLOWED_SCHEMES:
++        raise ValueError("Only http and https are allowed")
++
++    # Credentials are never acceptable: they enable allowlist bypasses such as
++    # ``https://api.example.com@evil.org/``.
++    if parts.username is not None or parts.password is not None or "@" in parts.netloc:
++        raise ValueError("URL must not contain credentials")
++
++    host = parts.hostname
++    if not host:
++        raise ValueError("URL must contain a host")
++    host = _normalize_host(host)
++    if not host:
++        raise ValueError("URL must contain a host")
++
++    try:
++        port = parts.port
++    except ValueError:
++        raise ValueError("URL contains an invalid port") from None
++    # ``urlsplit`` reports ``port is None`` both for "no port" and for an
++    # explicitly empty port (``host:/path``); the latter must be rejected.
++    if port is None and _has_empty_port(parts.netloc):
++        raise ValueError("URL contains an invalid port")
++    if port is not None and not 1 <= port <= 65535:
++        raise ValueError("URL contains an invalid port")
++
++    _reject_unsafe_ip_literal(host)
++
++    allowed = {_normalize_host(h) for h in allowed_hosts if isinstance(h, str) and h.strip()}
++    if host not in allowed:
++        raise ValueError(f"Host not allowed: {host}")
++
++    netloc = f"[{host}]" if ":" in host else host
++    if port is not None and port != _DEFAULT_PORTS[scheme]:
++        netloc = f"{netloc}:{port}"
++
++    path = parts.path or "/"
++    query = f"?{parts.query}" if parts.query else ""
++    return f"{scheme}://{netloc}{path}{query}"

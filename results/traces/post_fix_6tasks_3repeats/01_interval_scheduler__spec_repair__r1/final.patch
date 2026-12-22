@@ -1,0 +1,112 @@
+diff --git a/scheduler.py b/scheduler.py
+index 77b07ea..4b7ede0 100755
+--- a/scheduler.py
++++ b/scheduler.py
+@@ -1,48 +1,59 @@
+-"""Half-open interval scheduler utilities."""
+-
+-from __future__ import annotations
+-
+-Interval = tuple[int, int]
+-
+-
+-def merge_intervals(intervals: list[Interval]) -> list[Interval]:
+-    if not intervals:
+-        return []
+-    intervals.sort()
+-    merged: list[Interval] = [intervals[0]]
+-    for start, end in intervals[1:]:
+-        prev_start, prev_end = merged[-1]
+-        if start < prev_end:
+-            merged[-1] = (prev_start, max(prev_end, end))
+-        else:
+-            merged.append((start, end))
+-    return merged
+-
+-
+-def subtract_intervals(base: list[Interval], busy: list[Interval]) -> list[Interval]:
+-    clean_base = merge_intervals(base)
+-    clean_busy = merge_intervals(busy)
+-    result: list[Interval] = []
+-    for b_start, b_end in clean_base:
+-        cur_start = b_start
+-        for u_start, u_end in clean_busy:
+-            if u_end <= cur_start:
+-                continue
+-            if u_start >= b_end:
+-                break
+-            if u_start > cur_start:
+-                result.append((cur_start, u_start))
+-            cur_start = u_end
+-        if cur_start < b_end:
+-            result.append((cur_start, b_end))
+-    return result
+-
+-
+-def find_free_slots(
+-    busy: list[Interval],
+-    window: Interval,
+-    min_duration: int,
+-) -> list[Interval]:
+-    w_start, w_end = window
+-    free = subtract_intervals([(w_start, w_end)], busy)
+-    return [(s, e) for s, e in free if (e - s) > min_duration]
++"""Half-open interval scheduler utilities."""
++
++from __future__ import annotations
++
++Interval = tuple[int, int]
++
++
++def merge_intervals(intervals: list[Interval]) -> list[Interval]:
++    """Merge overlapping and directly adjacent half-open intervals.
++
++    The caller's list is never mutated and empty/inverted intervals
++    (``start >= end``) are ignored.
++    """
++    clean = sorted((start, end) for start, end in intervals if start < end)
++    if not clean:
++        return []
++    merged: list[Interval] = [clean[0]]
++    for start, end in clean[1:]:
++        prev_start, prev_end = merged[-1]
++        if start <= prev_end:
++            merged[-1] = (prev_start, max(prev_end, end))
++        else:
++            merged.append((start, end))
++    return merged
++
++
++def subtract_intervals(base: list[Interval], busy: list[Interval]) -> list[Interval]:
++    """Return the sorted, non-overlapping parts of ``base`` not covered by ``busy``."""
++    clean_base = merge_intervals(base)
++    clean_busy = merge_intervals(busy)
++    result: list[Interval] = []
++    for b_start, b_end in clean_base:
++        cur_start = b_start
++        for u_start, u_end in clean_busy:
++            if u_end <= cur_start:
++                continue
++            if u_start >= b_end:
++                break
++            if u_start > cur_start:
++                result.append((cur_start, u_start))
++            cur_start = max(cur_start, u_end)
++        if cur_start < b_end:
++            result.append((cur_start, b_end))
++    return result
++
++
++def find_free_slots(
++    busy: list[Interval],
++    window: Interval,
++    min_duration: int,
++) -> list[Interval]:
++    """Return all contiguous free intervals inside ``window`` of length >= ``min_duration``."""
++    if min_duration <= 0:
++        raise ValueError("min_duration must be positive")
++    w_start, w_end = window
++    if w_start >= w_end:
++        raise ValueError("window start must be before window end")
++    free = subtract_intervals([(w_start, w_end)], busy)
++    return [(s, e) for s, e in free if (e - s) >= min_duration]

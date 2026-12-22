@@ -1,0 +1,141 @@
+{
+  "preset": "v2",
+  "config_effective": {
+    "diagnoser_share": 0.2,
+    "coder_share": 0.55,
+    "reviewer_share": 0.85,
+    "direct_doc_read": true,
+    "enable_probe": true
+  },
+  "delivery_ok": true,
+  "verifier_ok": true,
+  "review_verdict": "APPROVE",
+  "repair_rounds": 0,
+  "tokens_spent": 183861,
+  "elapsed_seconds": 52.671,
+  "roles_participated": [
+    "coder",
+    "diagnoser",
+    "reviewer"
+  ],
+  "readonly_integrity_ok": true,
+  "readonly_hash_checks": [
+    {
+      "phase": "diagnoser",
+      "sha256_before": "2aa39ae54b61ba9f90ba0b7ff497fc83b86749f28b96dd27a8fc235c40d5062a",
+      "sha256_after": "2aa39ae54b61ba9f90ba0b7ff497fc83b86749f28b96dd27a8fc235c40d5062a",
+      "unchanged": true
+    },
+    {
+      "phase": "reviewer",
+      "sha256_before": "6233d3d94da443af928fbf6a6bcba13d5c9d7d763ad6b969505574e83e3d0321",
+      "sha256_after": "6233d3d94da443af928fbf6a6bcba13d5c9d7d763ad6b969505574e83e3d0321",
+      "unchanged": true
+    }
+  ],
+  "adherent": true,
+  "diagnosis": {
+    "root_causes": [
+      "ledger/discounts.py::apply_coupons iterates coupons in caller-supplied order instead of applying percent coupons first (descending value) then fixed coupons. In the failing test the fixed 50 is applied before the 10% percent coupon, yielding 300-50=250 -> 10% off = 225 instead of 300 -> 270 -> 220. Root cause of test_coupon_ordering_and_allocation_sum.",
+      "ledger/discounts.py::apply_coupons uses float arithmetic `int(round(remaining * (c.value / 10000.0)))`. Python's round() is banker's rounding (half-to-even) and float division loses precision, so discounts are not the required half-up integer `(amount * bps + 5000) // 10000`; this can be off by 1 cent and can even return float-derived cents.",
+      "ledger/discounts.py::apply_coupons does not deduplicate coupons by `code` (spec: keep first occurrence), so a repeated code is applied twice and over-discounts.",
+      "ledger/discounts.py::apply_coupons does not validate coupon inputs: percent `value` outside 0..10000 and negative fixed `value` are accepted (negative fixed would *increase* the total), and the `subtotal_cents <= 0` early return skips the unknown-kind ValueError path. Discount is only clamped at the end via `max(0, remaining)`, so intermediate `remaining` can go negative and later percent coupons then compute on a negative base.",
+      "ledger/settlement.py::create_invoice allocates net across line items with plain floor division `(li.gross_cents * net) // subtotal` and never distributes the remainder cents, so `sum(item.net_cents) != invoice.net_cents` whenever the division is not exact (e.g. 220 over three 100-cent items gives 73+73+73=219). Violates the required largest-fractional-remainder allocation with +1 to earliest items.",
+      "ledger/settlement.py::create_invoice computes tax with float `int(round(li.net_cents * tax_bps / 10000.0))` (banker's rounding + float), not the required half-up integer `(item.net_cents * tax_bps + 5000) // 10000`.",
+      "ledger/settlement.py::create_invoice performs no input validation: `unit_price_cents >= 0`, `qty > 0`, and `tax_bps >= 0` are never checked, so negative prices/quantities and negative tax rates silently produce nonsense invoices instead of raising ValueError.",
+      "ledger/settlement.py::process_refund computes each refund as `(item.net_cents * qty) // item.qty` (and the same for tax) from the ORIGINAL item totals rather than from the remaining unrefunded amounts. For net=200 over 3 units this yields 66+66+66=198, losing 2 cents; tax 10 over 3 units yields 3+3+3=9, losing 1 cent. Root cause of test_multi_step_partial_refund_exact_cents.",
+      "ledger/settlement.py::process_refund idempotency is keyed only on `refund_id` and returns the cached record unconditionally, so reusing a refund_id with DIFFERENT (invoice_id, sku, qty) silently returns the stale record instead of raising ValueError.",
+      "ledger/settlement.py::process_refund looks up `ledger.invoices[invoice_id]` with a bare dict index, raising KeyError instead of a ValueError for an unknown invoice, and the `qty <= 0` / over-refund checks are not distinguished from other validation failures (spec requires ValueError for qty < 1 and for cumulative qty exceeding purchased qty)."
+    ],
+    "target_files": [
+      "ledger/discounts.py",
+      "ledger/settlement.py",
+      "ledger/models.py"
+    ],
+    "repair_plan": [
+      "ledger/discounts.py: add a small integer half-up helper `_half_up(amount, bps) -> (amount * bps + 5000) // 10000` and use it everywhere a percentage is applied; remove all float division and `round()` from the module.",
+      "ledger/discounts.py::apply_coupons: validate inputs first — raise ValueError for unknown `kind`, for percent `value` outside 0..10000, and for negative fixed `value`. Do this before any early return so validation is not skipped when subtotal is 0 or coupons is empty.",
+      "ledger/discounts.py::apply_coupons: deduplicate coupons by `code`, keeping the FIRST occurrence, preserving relative order of the survivors.",
+      "ledger/discounts.py::apply_coupons: partition the deduplicated list into percent coupons sorted by `value` descending (stable sort so equal values keep original order) followed by fixed coupons in original order; apply percent coupons sequentially and compounding on the running `remaining`, then fixed coupons.",
+      "ledger/discounts.py::apply_coupons: clamp the running `remaining` at 0 after each step (never let it go negative) and return `subtotal_cents - remaining`, guaranteeing `0 <= discount <= subtotal_cents` and an int return.",
+      "ledger/settlement.py::create_invoice: validate every item — raise ValueError if `unit_price_cents < 0` or `qty <= 0`; raise ValueError if `tax_bps < 0`. Keep `subtotal = sum(gross_cents)` and `discount = apply_coupons(subtotal, coupons or [])`, `net = subtotal - discount`.",
+      "ledger/settlement.py::create_invoice: replace the floor-division allocation with a largest-remainder allocator: for each item compute `base = gross * net // subtotal` and `rem = gross * net % subtotal`; give the leftover `net - sum(base)` cents one each to items sorted by `(-rem, original_index)`; guard `subtotal == 0` (all items net 0).",
+      "ledger/settlement.py::create_invoice: compute per-line tax with the integer half-up formula `(li.net_cents * tax_bps + 5000) // 10000`, then set `invoice.tax_cents = sum(li.tax_cents)` and `invoice.total_cents = net + tax_cents`.",
+      "ledger/settlement.py::process_refund: make idempotency parameter-aware — if `refund_id` exists in `ledger.refunds`, compare `(invoice_id, sku, qty)` with the stored record and return it when identical, otherwise raise ValueError.",
+      "ledger/settlement.py::process_refund: validate `qty >= 1` (ValueError), resolve the invoice with a ValueError (not KeyError) when missing, resolve the SKU with ValueError, and raise ValueError when `item.refunded_qty + qty > item.qty`.",
+      "ledger/settlement.py::process_refund: compute the refund from the REMAINING unrefunded amounts, not the original totals — `remaining_net = item.net_cents - item.refunded_net_cents`, `remaining_tax = item.tax_cents - item.refunded_tax_cents`, `remaining_qty = item.qty - item.refunded_qty`; if `qty == remaining_qty` refund the full remainder, else `ref_net = remaining_net * qty // remaining_qty` and `ref_tax = remaining_tax * qty // remaining_qty`. This makes the final refund absorb all rounding residue so cumulative refunds equal the item totals exactly.",
+      "ledger/settlement.py::process_refund: keep the mutation order (update `refunded_qty`, `refunded_net_cents`, `refunded_tax_cents`, append to `inv.refunds`, store in `ledger.refunds`) and ensure all returned cents are plain ints.",
+      "ledger/models.py: keep the dataclass field layout and public API stable; only add int-coercion/validation helpers if needed (e.g. ensure `gross_cents` and `RefundRecord.total_cents` return int). Do not rename or reorder existing fields, since tests construct and read them positionally/by keyword."
+    ],
+    "edge_cases": [
+      "`sum(item.net_cents) == invoice.net_cents` must hold for every invoice, including when `net` is not divisible by the number of items and when item grosses are unequal (remainder goes to the largest fractional remainder, ties broken by original item index).",
+      "`invoice.tax_cents == sum(item.tax_cents)` and `invoice.total_cents == invoice.net_cents + invoice.tax_cents` must always hold.",
+      "All monetary values returned anywhere (LineItem fields, Invoice fields, RefundRecord fields, apply_coupons return) must be `int`, never `float`; no `round()`, `/`, or float literals in the money paths.",
+      "Half-up rounding must be exactly `(amount * bps + 5000) // 10000`; note this differs from Python's banker's rounding at exact .5 boundaries (e.g. 250 * 1000 bps -> 25, but 5 * 1000 bps -> 1 not 0).",
+      "Percent coupons must be applied before fixed coupons regardless of input order, and percent coupons among themselves in descending `value` order; equal `value` percent coupons must keep their original relative order (stable sort).",
+      "Percent coupons compound sequentially on the running amount, not on the original subtotal.",
+      "Duplicate coupon `code` entries must be deduplicated keeping the FIRST occurrence; the dedup must happen before ordering so a duplicate percent coupon is not applied twice.",
+      "Total discount must be clamped to `subtotal_cents` (never negative net); a fixed coupon larger than the remaining amount must not push `remaining` below 0 and must not make a later percent coupon compute on a negative base.",
+      "`apply_coupons(0, ...)` and `apply_coupons(subtotal, [])` must return 0, but input validation (unknown kind, out-of-range percent value, negative fixed value) must still raise ValueError rather than being skipped by an early return.",
+      "Percent coupon `value` must be within 0..10000; `value == 10000` discounts the whole remaining amount; `value == 0` is a no-op.",
+      "`create_invoice` must raise ValueError for `unit_price_cents < 0`, `qty <= 0`, and `tax_bps < 0`; `unit_price_cents == 0` and `tax_bps == 0` are legal.",
+      "An invoice whose items all have zero gross (subtotal 0) must not divide by zero during allocation; all line nets and taxes are 0.",
+      "Refund idempotency: replaying the same `refund_id` with identical `(invoice_id, sku, qty)` returns the original RefundRecord and must NOT mutate `refunded_qty`/`refunded_net_cents`/`refunded_tax_cents` or append a duplicate record to `inv.refunds`.",
+      "Refund idempotency: reusing a `refund_id` with a different invoice_id, sku, or qty must raise ValueError and leave all state untouched.",
+      "`qty < 1` (including 0 and negatives) must raise ValueError; cumulative refunded qty for a SKU must never exceed the purchased `item.qty`.",
+      "Refunding all units of an item across N partial refunds must make cumulative refunded net and tax equal `item.net_cents` and `item.tax_cents` exactly — the last refund must absorb the rounding residue (e.g. net 200 over 3 units -> 66, 66, 68; tax 10 over 3 units -> 3, 3, 4).",
+      "A single refund of the full remaining quantity must return exactly the remaining unrefunded net and tax, even when the per-unit division would be inexact.",
+      "Refund amounts must be computed from remaining unrefunded balances, so the order and granularity of partial refunds (1+1+1 vs 2+1 vs 3) all converge to the same exact totals.",
+      "Unknown `invoice_id` and unknown `sku` should raise ValueError (not KeyError/StopIteration) so callers can handle them uniformly.",
+      "Multiple line items sharing the same SKU: the existing first-match lookup is the contract; do not change it, but be aware refunds apply to the first matching line item."
+    ]
+  },
+  "review": {
+    "verdict": "APPROVE",
+    "blocking_issues": [],
+    "edge_case_checks": [
+      "Half-up rounding exactness: half_up_bps(5,1000)==1 (not 0) and half_up_bps(250,1000)==25 — matches (amount*bps+5000)//10000, no banker's rounding.",
+      "Coupon ordering: percent coupons applied before fixed regardless of input order, percent sorted descending by value with stable sort (key=-value preserves original relative order for equal values); verified apply_coupons(10000, [fixed100, percent1000, percent2500, dup percent9999]) == 3350, matching the hand-computed sequential-compounding result.",
+      "Duplicate coupon codes deduplicated keeping the FIRST occurrence (the later percent 9999 entry was dropped, not the earlier 1000).",
+      "Percent coupons compound sequentially on the running amount, not on the original subtotal (verified by manual replay).",
+      "Discount clamped to subtotal: apply_coupons(500, [fixed400, fixed400]) == 500; percent 10000 bps yields discount == subtotal and net == 0.",
+      "Allocation sum invariant: sum(item.net_cents) == invoice.net_cents for net not divisible by item count (3 items, net 999 -> [333,333,333]) and for unequal grosses (gross 100/200/300, net 599 -> [100,200,299], remainder to largest fractional remainders).",
+      "Tie-break by original item index: 3 equal-gross items with net 299 -> [100,100,99], leftover cent to the earliest index.",
+      "Tax invariants: invoice.tax_cents == sum(item.tax_cents) and invoice.total_cents == invoice.net_cents + invoice.tax_cents verified on multiple invoices; per-item tax uses half_up_bps.",
+      "All monetary values are int: type checks on LineItem.net_cents/tax_cents/gross_cents and apply_coupons return are int; no float literals, `/`, or round() in the money paths (only `//` and integer constants).",
+      "Multi-step partial refunds exact to the cent: item net 300/tax 21 over qty 3 refunded 1+1+1 -> 100/7 each, cumulative == (300,21); item net 299 over qty 3 refunded 1 then 2 -> 99 + 200 == 299 (final refund absorbs the remainder via the qty == remaining_qty branch).",
+      "Refund idempotency: replaying the same (invoice_id, sku, qty) returns the identical RefundRecord object without incrementing refunded_qty; reusing refund_id with different qty raises ValueError.",
+      "Over-refund guard: cumulative refunded qty exceeding item.qty raises ValueError; qty < 1 raises ValueError; unknown invoice and unknown SKU raise ValueError.",
+      "Zero-subtotal invoice (unit_price 0) yields net/tax/total 0 with no division-by-zero (subtotal <= 0 branch in _allocate_net); refunding a zero-net item returns 0/0 without error.",
+      "Input validation: unit_price_cents < 0, qty <= 0, tax_bps < 0, percent value outside 0..10000, negative fixed value, and unknown coupon kind all raise ValueError.",
+      "coupons=None handled (apply_coupons returns 0, create_invoice works); duplicate SKUs in one invoice allocate independently ([100,200])."
+    ],
+    "summary": "The patch satisfies every spec requirement. discounts.py replaces float/banker's rounding with pure-integer half-up `(amount*bps+5000)//10000`, validates coupon kinds/ranges, dedupes codes keeping the first occurrence, and applies percent coupons first in stable descending-value order with sequential compounding before fixed coupons, clamping the total discount to the subtotal. settlement.py validates item inputs and tax_bps, allocates net by largest-remainder with index tie-break so `sum(item.net_cents) == invoice.net_cents`, computes per-item tax with half-up integer math so `invoice.tax_cents == sum(item.tax_cents)` and `total == net + tax`, and implements refund idempotency (same params -> original record, different params -> ValueError), qty/cumulative guards, and pro-rata refunds that absorb the remainder on the final unit so cumulative refunded net/tax equal the item's net/tax exactly. All money values are ints; no float paths remain. Verifier passes and my probes found no counterexamples."
+  },
+  "rounds_history": [],
+  "role_telemetry": [
+    {
+      "role": "diagnoser",
+      "elapsed_s": 15.627,
+      "tokens": 32654,
+      "captured": true,
+      "workspace_unchanged": true
+    },
+    {
+      "role": "coder",
+      "elapsed_s": 18.447,
+      "tokens": 113209,
+      "hard_budget_tokens": 125040,
+      "steps": 10,
+      "status": "stopped",
+      "reason": "budget exhausted before model call: conservative input reservation requires 18934 of 11831 remaining tokens, leaving no output headroom"
+    },
+    {
+      "role": "reviewer",
+      "elapsed_s": 17.088,
+      "tokens": 37998,
+      "verdict": "APPROVE",
+      "workspace_unchanged": true
+    }
+  ]
+}

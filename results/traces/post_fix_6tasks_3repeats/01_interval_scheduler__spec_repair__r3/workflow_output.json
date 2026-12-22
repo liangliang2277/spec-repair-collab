@@ -1,0 +1,124 @@
+{
+  "preset": "v2",
+  "config_effective": {
+    "diagnoser_share": 0.2,
+    "coder_share": 0.55,
+    "reviewer_share": 0.85,
+    "direct_doc_read": true,
+    "enable_probe": true
+  },
+  "delivery_ok": true,
+  "verifier_ok": true,
+  "review_verdict": "APPROVE",
+  "repair_rounds": 0,
+  "tokens_spent": 138999,
+  "elapsed_seconds": 37.818,
+  "roles_participated": [
+    "coder",
+    "diagnoser",
+    "reviewer"
+  ],
+  "readonly_integrity_ok": true,
+  "readonly_hash_checks": [
+    {
+      "phase": "diagnoser",
+      "sha256_before": "beb2b37b8e84ba90e4171994549e55c8fb2520e8c6665410a1a1c4e50895945f",
+      "sha256_after": "beb2b37b8e84ba90e4171994549e55c8fb2520e8c6665410a1a1c4e50895945f",
+      "unchanged": true
+    },
+    {
+      "phase": "reviewer",
+      "sha256_before": "a9b836e829a429c150d630e2ca06da700e857b558dc0bc208a4072a3e27f59f5",
+      "sha256_after": "a9b836e829a429c150d630e2ca06da700e857b558dc0bc208a4072a3e27f59f5",
+      "unchanged": true
+    }
+  ],
+  "adherent": true,
+  "diagnosis": {
+    "root_causes": [
+      "merge_intervals mutates the caller's list: line 11 calls `intervals.sort()` in place on the argument. tests/test_visible.py:7 asserts `raw` is unchanged after the call. Because subtract_intervals passes `base` and `busy` directly into merge_intervals, this in-place sort also silently mutates the lists of every subtract_intervals caller.",
+      "merge_intervals fails to merge directly adjacent half-open intervals: line 15 tests `if start < prev_end`, so `[1,3)` followed by `[3,5)` (start == prev_end) takes the else branch and is appended separately, yielding [(1,3),(3,5),(5,7)] instead of [(1,7)]. For half-open intervals adjacency must merge, so the condition must be `start <= prev_end`.",
+      "merge_intervals does not filter empty/invalid intervals (start >= end): there is no filter anywhere in the function. An empty interval such as (5,5) or an inverted one such as (7,3) is retained; after sorting, an inverted interval can land at index 0 and become merged[0], swallowing or corrupting all later intervals. The spec requires ignoring all intervals with start >= end.",
+      "find_free_slots uses a strict length comparison: line 48 filters with `(e - s) > min_duration`, which discards free slots whose length is exactly min_duration. tests/test_visible.py:15 expects (0,2) (length 2) to be returned for min_duration=2, so the comparison must be `>=`.",
+      "find_free_slots performs no argument validation: it never raises ValueError for min_duration <= 0 nor for w_start >= w_end, both of which the specification explicitly requires. With w_start >= w_end the current code silently returns [] (or garbage) instead of raising.",
+      "subtract_intervals inherits the merge bugs and is additionally fragile to empty busy intervals: because clean_busy can contain zero-length intervals, the loop at lines 28-35 can hit `u_start > cur_start` on an empty interval, emit a spurious fragment (cur_start, u_start), and then set `cur_start = u_end`, corrupting the remainder of the base interval. The loop also relies on clean_busy being sorted and non-overlapping, which only holds once merge_intervals is fixed."
+    ],
+    "target_files": [
+      "scheduler.py"
+    ],
+    "repair_plan": [
+      "In merge_intervals, stop mutating the input: replace `intervals.sort()` with a sorted copy, e.g. `ordered = sorted(intervals)` (or `sorted(intervals, key=lambda iv: (iv[0], iv[1]))`), and iterate over `ordered` instead of `intervals`.",
+      "In merge_intervals, filter out invalid intervals before merging: build `ordered = sorted((s, e) for s, e in intervals if s < e)` so every interval with start >= end (empty or inverted) is dropped. Return [] when the filtered list is empty (this also covers the original `if not intervals` early return).",
+      "In merge_intervals, merge adjacent as well as overlapping intervals: change the condition on line 15 from `if start < prev_end` to `if start <= prev_end`, keeping `merged[-1] = (prev_start, max(prev_end, end))` so the merged end is the maximum of the two ends.",
+      "In find_free_slots, add input validation at the top of the function: `w_start, w_end = window`; raise `ValueError` if `min_duration <= 0` and raise `ValueError` if `w_start >= w_end`. Validate before doing any work so invalid calls never return a value.",
+      "In find_free_slots, change the length filter from `(e - s) > min_duration` to `(e - s) >= min_duration` so slots of exactly min_duration are included.",
+      "In subtract_intervals, keep the merge-based approach (clean_base = merge_intervals(base), clean_busy = merge_intervals(busy)) but make the inner loop robust to degenerate busy intervals: skip any busy interval with `u_end <= u_start` (or rely on the now-filtered merge) and clamp with `cur_start = max(cur_start, u_end)` so cur_start can never move backwards. Preserve the existing `u_end <= cur_start: continue` and `u_start >= b_end: break` guards, and the trailing `if cur_start < b_end: result.append((cur_start, b_end))` so no zero-length fragment is ever emitted.",
+      "Re-run the visible tests to confirm: merge_intervals([(5,7),(1,3),(3,5)]) == [(1,7)] with the input list unmodified; subtract_intervals([(0,10)], [(2,4),(6,8)]) == [(0,2),(4,6),(8,10)]; find_free_slots([(2,5)], (0,10), min_duration=2) == [(0,2),(5,10)]."
+    ],
+    "edge_cases": [
+      "merge_intervals must not mutate its argument list in any way (no in-place sort, no in-place append/assignment on the input); the returned list must be a fresh object, and the input's element order must be preserved exactly as passed.",
+      "merge_intervals([]) returns []; merge_intervals of only invalid intervals (e.g. [(5,5),(7,3)]) returns [].",
+      "Empty intervals (start == end) and inverted intervals (start > end) must be silently ignored everywhere, including when they appear in the middle of an otherwise valid list and when they are the only entries.",
+      "Adjacency must merge: [1,3) + [3,5) -> [1,5); a chain of touching intervals collapses to one; a single interval is returned unchanged.",
+      "Nested/contained intervals must not shrink the merged result: [1,10) + [3,4) -> [1,10) (max of ends, never the later interval's end).",
+      "Duplicate identical intervals collapse to one.",
+      "subtract_intervals must accept unsorted base and unsorted busy inputs and always return sorted, non-overlapping, non-empty intervals.",
+      "subtract_intervals with empty busy returns the merged base; with busy fully covering base returns []; with busy entirely outside base returns the merged base unchanged.",
+      "subtract_intervals must handle partial overlaps at either edge, full containment of a base interval by a busy interval, and multiple busy blocks splitting one base interval into several pieces.",
+      "subtract_intervals must never emit zero-length fragments: a busy interval that starts exactly at cur_start or ends exactly at b_end must not produce an empty tuple.",
+      "subtract_intervals must not mutate its base or busy arguments (guaranteed once merge_intervals copies).",
+      "find_free_slots must raise ValueError when min_duration <= 0 (including 0 and negatives) and when w_start >= w_end (including w_start == w_end).",
+      "find_free_slots must include free slots whose length is exactly min_duration (>= comparison, not >).",
+      "find_free_slots must clip free time to the window: busy intervals extending beyond w_start/w_end must not produce slots outside the window, and the result must be sorted and non-overlapping.",
+      "find_free_slots with no busy intervals returns the whole window as a single slot when its length >= min_duration, else [].",
+      "find_free_slots with busy covering the entire window returns [].",
+      "All returned intervals must satisfy start < end and be half-open; results must be lists of 2-tuples of ints."
+    ]
+  },
+  "review": {
+    "verdict": "APPROVE",
+    "blocking_issues": [],
+    "edge_case_checks": [
+      "merge_intervals does not mutate input: input list [(5,7),(1,3),(3,5),(2,2),(9,4)] unchanged after call; returns a fresh list object (verified `r is not inp`).",
+      "merge_intervals([]) -> []; merge_intervals([(5,5),(7,3)]) -> [] (all-invalid input).",
+      "Invalid intervals ignored mid-list: [(1,3),(4,4),(5,2),(6,8)] -> [(1,3),(6,8)].",
+      "Adjacency merges: [(1,3),(3,5)] -> [(1,5)]; chain [(1,3),(3,5),(5,7)] -> [(1,7)].",
+      "Nested containment uses max end: [(1,10),(3,4)] -> [(1,10)].",
+      "Duplicates collapse: [(1,3),(1,3)] -> [(1,3)]; single interval returned unchanged.",
+      "subtract_intervals with unsorted base and busy: base [(10,20),(0,5)], busy [(12,14),(16,18),(3,4)] -> [(0,3),(4,5),(10,12),(14,16),(18,20)] (sorted, non-overlapping, non-empty).",
+      "subtract_intervals with empty busy returns merged base; busy fully covering base -> []; busy entirely outside base -> merged base unchanged.",
+      "subtract_intervals with invalid busy entries [(2,2),(5,1),(3,4)] over [(0,10)] -> [(0,3),(4,10)]; invalid base entries [(0,0),(5,3),(1,4)] -> [(1,2),(3,4)].",
+      "subtract_intervals with busy exactly abutting base edges [(0,5),(5,10)] over [(0,10)] -> [] (no zero-length residue); busy wider than base [(0,5),(6,20)] over [(3,7)] -> [(5,6)].",
+      "find_free_slots exact-duration boundary: window (0,4), min_duration 4 -> [(0,4)] (>= comparison, not >).",
+      "find_free_slots raises ValueError for min_duration 0 and -1, and for windows (5,5) and (7,3).",
+      "find_free_slots with busy outside window or invalid busy entries returns the full window when long enough."
+    ],
+    "summary": "The patch correctly fixes all three functions. merge_intervals now builds a fresh sorted list from a generator comprehension (no in-place sort/append on the caller's list), filters start >= end, and merges on `start <= prev_end` so adjacency collapses while max(prev_end, end) preserves containment. subtract_intervals benefits from the cleaned inputs and the `cur_start = max(cur_start, u_end)` guard, which prevents a busy interval from rewinding the cursor (the original bug); verified against unsorted, contained, splitting, abutting, and out-of-range busy blocks. find_free_slots adds the required ValueError guards for min_duration <= 0 and w_start >= w_end and fixes the off-by-one `>` to `>=` so exact-duration slots are returned. All 3 visible tests pass and my probe of ~25 edge cases found no defects. Non-blocking nit only: the diff includes a stray `__pycache__/scheduler.cpython-310.pyc` build artifact that should ideally not be committed."
+  },
+  "rounds_history": [],
+  "role_telemetry": [
+    {
+      "role": "diagnoser",
+      "elapsed_s": 10.268,
+      "tokens": 13317,
+      "captured": true,
+      "workspace_unchanged": true
+    },
+    {
+      "role": "coder",
+      "elapsed_s": 20.26,
+      "tokens": 114336,
+      "hard_budget_tokens": 135675,
+      "steps": 14,
+      "status": "completed",
+      "reason": null
+    },
+    {
+      "role": "reviewer",
+      "elapsed_s": 6.15,
+      "tokens": 11346,
+      "verdict": "APPROVE",
+      "workspace_unchanged": true
+    }
+  ]
+}

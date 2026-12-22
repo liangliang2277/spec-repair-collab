@@ -1,0 +1,87 @@
+diff --git a/evaluator.py b/evaluator.py
+index 45a09ad..752f79e 100755
+--- a/evaluator.py
++++ b/evaluator.py
+@@ -39,41 +39,51 @@ class _Parser:
+         return tok
+ 
+     def parse_expr(self) -> float:
++        """expr := term (('+' | '-') term)*  -- left-associative."""
+         left = self.parse_term()
+-        tok = self.peek()
+-        if tok and tok[0] == "OP" and tok[1] in ("+", "-"):
+-            self.consume()
+-            right = self.parse_expr()
+-            return left + right if tok[1] == "+" else left - right
+-        return left
+-
+-    def parse_term(self) -> float:
+-        left = self.parse_power()
+-        tok = self.peek()
+-        if tok and tok[0] == "OP" and tok[1] in ("*", "/"):
++        while (tok := self.peek()) and tok[0] == "OP" and tok[1] in ("+", "-"):
+             self.consume()
+             right = self.parse_term()
+-            if tok[1] == "*":
+-                return left * right
+-            return left / right
++            left = left + right if tok[1] == "+" else left - right
+         return left
+ 
+-    def parse_power(self) -> float:
++    def parse_term(self) -> float:
++        """term := unary (('*' | '/') unary)*  -- left-associative."""
+         left = self.parse_unary()
+-        tok = self.peek()
+-        if tok and tok == ("OP", "**"):
++        while (tok := self.peek()) and tok[0] == "OP" and tok[1] in ("*", "/"):
+             self.consume()
+-            right = self.parse_power()
+-            return left ** right
++            right = self.parse_unary()
++            left = left * right if tok[1] == "*" else left / right
+         return left
+ 
+     def parse_unary(self) -> float:
++        """unary := ('+' | '-') power | power.
++
++        Unary signs bind looser than ``**`` (so ``-2 ** 2 == -(2 ** 2)``) but
++        tighter than ``*``/``/``.  The operand of a sign is a ``power``, not
++        another ``unary``, so stacked signs still bind looser than ``**``:
++        ``- -2 ** 2 == -(-(2 ** 2)) == -4.0``.
++        """
+         tok = self.peek()
+         if tok and tok[0] == "OP" and tok[1] in ("+", "-"):
+             self.consume()
+-            val = self.parse_unary()
++            val = self.parse_power()
+             return val if tok[1] == "+" else -val
+-        return self.parse_primary()
++        return self.parse_power()
++
++    def parse_power(self) -> float:
++        """power := primary ('**' unary)?  -- right-associative.
++
++        The exponent is a full ``unary`` so ``2 ** -1 == 0.5`` and
++        ``2 ** -1 ** 2 == 2 ** (-(1 ** 2)) == 0.5``.
++        """
++        left = self.parse_primary()
++        tok = self.peek()
++        if tok and tok == ("OP", "**"):
++            self.consume()
++            right = self.parse_unary()
++            return left ** right
++        return left
+ 
+     def parse_primary(self) -> float:
+         tok = self.peek()
+@@ -104,4 +114,8 @@ def evaluate(expr: str, env: dict[str, float] | None = None) -> float:
+     if not tokens:
+         raise SyntaxError("Empty expression")
+     parser = _Parser(tokens, env or {})
+-    return parser.parse_expr()
++    result = parser.parse_expr()
++    trailing = parser.peek()
++    if trailing is not None:
++        raise SyntaxError(f"Unexpected trailing token: {trailing[1]!r}")
++    return result

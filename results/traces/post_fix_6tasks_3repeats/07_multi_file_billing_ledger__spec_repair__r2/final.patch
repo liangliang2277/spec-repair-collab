@@ -1,0 +1,335 @@
+diff --git a/ledger/discounts.py b/ledger/discounts.py
+index 4cef5ed..248f140 100755
+--- a/ledger/discounts.py
++++ b/ledger/discounts.py
+@@ -1,27 +1,84 @@
+-"""Coupon normalization and discount calculation."""
+-
+-from __future__ import annotations
+-
+-from dataclasses import dataclass
+-
+-
+-@dataclass(frozen=True)
+-class Coupon:
+-    code: str
+-    kind: str  # "percent" (basis points 0..10000) or "fixed" (cents)
+-    value: int
+-
+-
+-def apply_coupons(subtotal_cents: int, coupons: list[Coupon]) -> int:
+-    if subtotal_cents <= 0 or not coupons:
+-        return 0
+-    remaining = subtotal_cents
+-    for c in coupons:
+-        if c.kind == "percent":
+-            cut = int(round(remaining * (c.value / 10000.0)))
+-            remaining -= cut
+-        elif c.kind == "fixed":
+-            remaining -= c.value
+-        else:
+-            raise ValueError(f"Unknown coupon kind: {c.kind}")
+-    return subtotal_cents - max(0, remaining)
++"""Coupon normalization and discount calculation."""
++
++from __future__ import annotations
++
++from dataclasses import dataclass
++
++_BPS_DENOMINATOR = 10000
++_BPS_HALF = 5000
++
++
++@dataclass(frozen=True)
++class Coupon:
++    code: str
++    kind: str  # "percent" (basis points 0..10000) or "fixed" (cents)
++    value: int
++
++
++def half_up_bps(amount_cents: int, bps: int) -> int:
++    """Integer half-up percentage of ``amount_cents`` given ``bps`` basis points.
++
++    Uses ``(amount * bps + 5000) // 10000`` so no float arithmetic is ever
++    involved and the result is always a plain ``int``.
++    """
++    return (amount_cents * bps + _BPS_HALF) // _BPS_DENOMINATOR
++
++
++def _validate(coupon: Coupon) -> None:
++    if coupon.kind == "percent":
++        if not 0 <= coupon.value <= _BPS_DENOMINATOR:
++            raise ValueError(
++                f"Percent coupon {coupon.code!r} value must be in 0..10000 basis points, "
++                f"got {coupon.value}"
++            )
++    elif coupon.kind == "fixed":
++        if coupon.value < 0:
++            raise ValueError(
++                f"Fixed coupon {coupon.code!r} value must be >= 0 cents, got {coupon.value}"
++            )
++    else:
++        raise ValueError(f"Unknown coupon kind: {coupon.kind}")
++
++
++def _dedupe(coupons: list[Coupon]) -> list[Coupon]:
++    """Drop duplicate coupon codes, keeping the first occurrence."""
++    seen: set[str] = set()
++    unique: list[Coupon] = []
++    for c in coupons:
++        if c.code in seen:
++            continue
++        seen.add(c.code)
++        unique.append(c)
++    return unique
++
++
++def apply_coupons(subtotal_cents: int, coupons: list[Coupon]) -> int:
++    """Return the total discount in integer cents for ``subtotal_cents``.
++
++    Percent coupons are applied first, in descending ``value`` order (stable, so
++    equal values keep their first-seen order) and compound sequentially on the
++    running balance. Fixed-amount coupons follow, in their original relative
++    order. The total discount is clamped to ``subtotal_cents``.
++    """
++    if subtotal_cents <= 0 or not coupons:
++        return 0
++
++    unique = _dedupe(coupons)
++    for c in unique:
++        _validate(c)
++
++    percent = sorted(
++        (c for c in unique if c.kind == "percent"),
++        key=lambda c: c.value,
++        reverse=True,
++    )
++    fixed = [c for c in unique if c.kind == "fixed"]
++
++    remaining = subtotal_cents
++    for c in percent:
++        cut = half_up_bps(remaining, c.value)
++        remaining -= min(cut, remaining)
++    for c in fixed:
++        remaining = max(0, remaining - c.value)
++
++    return subtotal_cents - remaining
+diff --git a/ledger/settlement.py b/ledger/settlement.py
+index 8a5b137..c77d934 100755
+--- a/ledger/settlement.py
++++ b/ledger/settlement.py
+@@ -1,74 +1,140 @@
+-"""Invoice creation and partial refund settlement."""
+-
+-from __future__ import annotations
+-
+-from .discounts import Coupon, apply_coupons
+-from .models import Invoice, LineItem, RefundRecord
+-
+-
+-class BillingLedger:
+-    def __init__(self) -> None:
+-        self.invoices: dict[str, Invoice] = {}
+-        self.refunds: dict[str, RefundRecord] = {}
+-
+-
+-def create_invoice(
+-    invoice_id: str,
+-    items: list[tuple[str, int, int]],
+-    coupons: list[Coupon] | None = None,
+-    tax_bps: int = 0,
+-) -> Invoice:
+-    line_items = [LineItem(sku=s, unit_price_cents=p, qty=q) for s, p, q in items]
+-    subtotal = sum(li.gross_cents for li in line_items)
+-    discount = apply_coupons(subtotal, coupons or [])
+-    net = subtotal - discount
+-
+-    for li in line_items:
+-        li.net_cents = (li.gross_cents * net) // subtotal if subtotal else 0
+-        li.tax_cents = int(round(li.net_cents * tax_bps / 10000.0))
+-
+-    total_tax = sum(li.tax_cents for li in line_items)
+-    return Invoice(
+-        invoice_id=invoice_id,
+-        items=line_items,
+-        subtotal_cents=subtotal,
+-        discount_cents=discount,
+-        net_cents=net,
+-        tax_cents=total_tax,
+-        total_cents=net + total_tax,
+-    )
+-
+-
+-def process_refund(
+-    ledger: BillingLedger,
+-    invoice_id: str,
+-    refund_id: str,
+-    sku: str,
+-    qty: int,
+-) -> RefundRecord:
+-    if refund_id in ledger.refunds:
+-        return ledger.refunds[refund_id]
+-    inv = ledger.invoices[invoice_id]
+-    item = next((li for li in inv.items if li.sku == sku), None)
+-    if item is None:
+-        raise ValueError(f"Unknown SKU: {sku}")
+-    if qty <= 0 or item.refunded_qty + qty > item.qty:
+-        raise ValueError("Invalid refund quantity")
+-
+-    ref_net = (item.net_cents * qty) // item.qty
+-    ref_tax = (item.tax_cents * qty) // item.qty
+-    item.refunded_qty += qty
+-    item.refunded_net_cents += ref_net
+-    item.refunded_tax_cents += ref_tax
+-
+-    rec = RefundRecord(
+-        refund_id=refund_id,
+-        invoice_id=invoice_id,
+-        sku=sku,
+-        qty=qty,
+-        net_cents=ref_net,
+-        tax_cents=ref_tax,
+-    )
+-    inv.refunds.append(rec)
+-    ledger.refunds[refund_id] = rec
+-    return rec
++"""Invoice creation and partial refund settlement."""
++
++from __future__ import annotations
++
++from .discounts import Coupon, apply_coupons, half_up_bps
++from .models import Invoice, LineItem, RefundRecord
++
++
++class BillingLedger:
++    def __init__(self) -> None:
++        self.invoices: dict[str, Invoice] = {}
++        self.refunds: dict[str, RefundRecord] = {}
++
++
++def _allocate_net(line_items: list[LineItem], net_cents: int, subtotal_cents: int) -> None:
++    """Split ``net_cents`` across ``line_items`` proportionally to gross cents.
++
++    Each item gets ``gross * net // subtotal``; the leftover cents are handed out
++    one at a time to the items with the largest fractional remainder, ties broken
++    by original item index, so ``sum(item.net_cents) == net_cents`` exactly.
++    """
++    if subtotal_cents <= 0:
++        for li in line_items:
++            li.net_cents = 0
++        return
++
++    shares: list[int] = []
++    remainders: list[int] = []
++    for li in line_items:
++        numerator = li.gross_cents * net_cents
++        shares.append(numerator // subtotal_cents)
++        remainders.append(numerator % subtotal_cents)
++
++    leftover = net_cents - sum(shares)
++    order = sorted(range(len(line_items)), key=lambda i: (-remainders[i], i))
++    for i in order[:leftover]:
++        shares[i] += 1
++
++    for li, share in zip(line_items, shares):
++        li.net_cents = share
++
++
++def create_invoice(
++    invoice_id: str,
++    items: list[tuple[str, int, int]],
++    coupons: list[Coupon] | None = None,
++    tax_bps: int = 0,
++) -> Invoice:
++    if tax_bps < 0:
++        raise ValueError(f"tax_bps must be >= 0, got {tax_bps}")
++
++    line_items: list[LineItem] = []
++    for sku, unit_price_cents, qty in items:
++        if unit_price_cents < 0:
++            raise ValueError(
++                f"Item {sku!r} unit_price_cents must be >= 0, got {unit_price_cents}"
++            )
++        if qty <= 0:
++            raise ValueError(f"Item {sku!r} qty must be > 0, got {qty}")
++        line_items.append(LineItem(sku=sku, unit_price_cents=unit_price_cents, qty=qty))
++
++    subtotal = sum(li.gross_cents for li in line_items)
++    discount = apply_coupons(subtotal, coupons or [])
++    net = subtotal - discount
++
++    _allocate_net(line_items, net, subtotal)
++    for li in line_items:
++        li.tax_cents = half_up_bps(li.net_cents, tax_bps)
++
++    total_tax = sum(li.tax_cents for li in line_items)
++    return Invoice(
++        invoice_id=invoice_id,
++        items=line_items,
++        subtotal_cents=subtotal,
++        discount_cents=discount,
++        net_cents=net,
++        tax_cents=total_tax,
++        total_cents=net + total_tax,
++    )
++
++
++def process_refund(
++    ledger: BillingLedger,
++    invoice_id: str,
++    refund_id: str,
++    sku: str,
++    qty: int,
++) -> RefundRecord:
++    if refund_id in ledger.refunds:
++        existing = ledger.refunds[refund_id]
++        if (existing.invoice_id, existing.sku, existing.qty) == (invoice_id, sku, qty):
++            return existing
++        raise ValueError(
++            f"refund_id {refund_id!r} was already used for a different refund "
++            f"(invoice_id={existing.invoice_id!r}, sku={existing.sku!r}, qty={existing.qty})"
++        )
++
++    inv = ledger.invoices.get(invoice_id)
++    if inv is None:
++        raise ValueError(f"Unknown invoice: {invoice_id}")
++
++    item = next((li for li in inv.items if li.sku == sku), None)
++    if item is None:
++        raise ValueError(f"Unknown SKU: {sku}")
++    if qty < 1:
++        raise ValueError(f"Refund qty must be >= 1, got {qty}")
++    if item.refunded_qty + qty > item.qty:
++        raise ValueError(
++            f"Refund qty {qty} exceeds remaining refundable qty "
++            f"{item.qty - item.refunded_qty} for SKU {sku!r}"
++        )
++
++    remaining_qty = item.qty - item.refunded_qty
++    remaining_net = item.net_cents - item.refunded_net_cents
++    remaining_tax = item.tax_cents - item.refunded_tax_cents
++
++    if qty == remaining_qty:
++        # Final refund absorbs any rounding remainder so the cumulative totals
++        # match the line item exactly.
++        ref_net = remaining_net
++        ref_tax = remaining_tax
++    else:
++        ref_net = remaining_net * qty // remaining_qty
++        ref_tax = remaining_tax * qty // remaining_qty
++
++    item.refunded_qty += qty
++    item.refunded_net_cents += ref_net
++    item.refunded_tax_cents += ref_tax
++
++    rec = RefundRecord(
++        refund_id=refund_id,
++        invoice_id=invoice_id,
++        sku=sku,
++        qty=qty,
++        net_cents=ref_net,
++        tax_cents=ref_tax,
++    )
++    inv.refunds.append(rec)
++    ledger.refunds[refund_id] = rec
++    return rec

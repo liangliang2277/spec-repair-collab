@@ -1,0 +1,251 @@
+diff --git a/evaluator.py b/evaluator.py
+index 45a09ad..9423d7e 100755
+--- a/evaluator.py
++++ b/evaluator.py
+@@ -1,107 +1,139 @@
+-"""Safe recursive-descent arithmetic expression evaluator."""
+-
+-from __future__ import annotations
+-
+-import re
+-
+-_TOKEN_RE = re.compile(
+-    r"\s*(?:(\d+(?:\.\d+)?)|([A-Za-z_][A-Za-z0-9_]*)|(\*\*|[+\-*/()])|(\S))"
+-)
+-
+-
+-def _tokenize(expr: str) -> list[tuple[str, str]]:
+-    tokens: list[tuple[str, str]] = []
+-    for m in _TOKEN_RE.finditer(expr):
+-        num, ident, op, bad = m.groups()
+-        if bad is not None:
+-            raise SyntaxError(f"Unexpected character: {bad!r}")
+-        if num is not None:
+-            tokens.append(("NUM", num))
+-        elif ident is not None:
+-            tokens.append(("IDENT", ident))
+-        elif op is not None:
+-            tokens.append(("OP", op))
+-    return tokens
+-
+-
+-class _Parser:
+-    def __init__(self, tokens: list[tuple[str, str]], env: dict[str, float]) -> None:
+-        self.tokens = tokens
+-        self.pos = 0
+-        self.env = env
+-
+-    def peek(self) -> tuple[str, str] | None:
+-        return self.tokens[self.pos] if self.pos < len(self.tokens) else None
+-
+-    def consume(self) -> tuple[str, str]:
+-        tok = self.tokens[self.pos]
+-        self.pos += 1
+-        return tok
+-
+-    def parse_expr(self) -> float:
+-        left = self.parse_term()
+-        tok = self.peek()
+-        if tok and tok[0] == "OP" and tok[1] in ("+", "-"):
+-            self.consume()
+-            right = self.parse_expr()
+-            return left + right if tok[1] == "+" else left - right
+-        return left
+-
+-    def parse_term(self) -> float:
+-        left = self.parse_power()
+-        tok = self.peek()
+-        if tok and tok[0] == "OP" and tok[1] in ("*", "/"):
+-            self.consume()
+-            right = self.parse_term()
+-            if tok[1] == "*":
+-                return left * right
+-            return left / right
+-        return left
+-
+-    def parse_power(self) -> float:
+-        left = self.parse_unary()
+-        tok = self.peek()
+-        if tok and tok == ("OP", "**"):
+-            self.consume()
+-            right = self.parse_power()
+-            return left ** right
+-        return left
+-
+-    def parse_unary(self) -> float:
+-        tok = self.peek()
+-        if tok and tok[0] == "OP" and tok[1] in ("+", "-"):
+-            self.consume()
+-            val = self.parse_unary()
+-            return val if tok[1] == "+" else -val
+-        return self.parse_primary()
+-
+-    def parse_primary(self) -> float:
+-        tok = self.peek()
+-        if tok is None:
+-            raise SyntaxError("Unexpected end of expression")
+-        kind, val = tok
+-        if kind == "NUM":
+-            self.consume()
+-            return float(val)
+-        if kind == "IDENT":
+-            self.consume()
+-            if val not in self.env:
+-                raise NameError(f"Unknown variable: {val}")
+-            return float(self.env[val])
+-        if kind == "OP" and val == "(":
+-            self.consume()
+-            inner = self.parse_expr()
+-            closing = self.peek()
+-            if closing != ("OP", ")"):
+-                raise SyntaxError("Missing closing parenthesis")
+-            self.consume()
+-            return inner
+-        raise SyntaxError(f"Unexpected token: {val!r}")
+-
+-
+-def evaluate(expr: str, env: dict[str, float] | None = None) -> float:
+-    tokens = _tokenize(expr)
+-    if not tokens:
+-        raise SyntaxError("Empty expression")
+-    parser = _Parser(tokens, env or {})
+-    return parser.parse_expr()
++"""Safe recursive-descent arithmetic expression evaluator.
++
++Grammar (lowest to highest precedence)::
++
++    expr    := term (('+' | '-') term)*          # left-associative
++    term    := power (('*' | '/') power)*        # left-associative
++    unary   := ('+' | '-') unary | power
++    power   := primary ['**' unary]              # right-associative
++    primary := NUM | IDENT | '(' expr ')'
++
++Because ``unary`` delegates to ``power`` (and not the other way round),
++``**`` binds tighter than unary minus: ``-2 ** 2 == -4.0``.  Because the
++right operand of ``**`` is a ``unary``, ``2 ** -1 == 0.5`` and
++``2 ** 3 ** 2 == 512.0`` both work.
++"""
++
++from __future__ import annotations
++
++import re
++
++# Anchored at the current scan position; the ``\s*`` prefix is consumed as
++# part of the match so tokenization stays contiguous and total.
++_TOKEN_RE = re.compile(
++    r"\s*(?:(\d+(?:\.\d+)?)|([A-Za-z_][A-Za-z0-9_]*)|(\*\*|[+\-*/()]))"
++)
++
++
++def _tokenize(expr: str) -> list[tuple[str, str]]:
++    """Split ``expr`` into ``(kind, text)`` tokens.
++
++    Every character of ``expr`` must be consumed by a token (or by the
++    whitespace prefix of one); anything else raises ``SyntaxError``.
++    """
++    tokens: list[tuple[str, str]] = []
++    pos = 0
++    length = len(expr)
++    while pos < length:
++        m = _TOKEN_RE.match(expr, pos)
++        if m is None:
++            # Either trailing whitespace or an unexpected character.
++            if expr[pos:].strip() == "":
++                break
++            raise SyntaxError(f"Unexpected character: {expr[pos]!r}")
++        num, ident, op = m.groups()
++        if num is not None:
++            tokens.append(("NUM", num))
++        elif ident is not None:
++            tokens.append(("IDENT", ident))
++        else:
++            tokens.append(("OP", op))
++        pos = m.end()
++    return tokens
++
++
++class _Parser:
++    def __init__(self, tokens: list[tuple[str, str]], env: dict[str, float]) -> None:
++        self.tokens = tokens
++        self.pos = 0
++        self.env = env
++
++    def peek(self) -> tuple[str, str] | None:
++        return self.tokens[self.pos] if self.pos < len(self.tokens) else None
++
++    def consume(self) -> tuple[str, str]:
++        tok = self.tokens[self.pos]
++        self.pos += 1
++        return tok
++
++    def parse_expr(self) -> float:
++        left = self.parse_term()
++        while True:
++            tok = self.peek()
++            if tok is None or tok[0] != "OP" or tok[1] not in ("+", "-"):
++                return left
++            self.consume()
++            right = self.parse_term()
++            left = left + right if tok[1] == "+" else left - right
++
++    def parse_term(self) -> float:
++        left = self.parse_unary()
++        while True:
++            tok = self.peek()
++            if tok is None or tok[0] != "OP" or tok[1] not in ("*", "/"):
++                return left
++            self.consume()
++            right = self.parse_unary()
++            left = left * right if tok[1] == "*" else left / right
++
++    def parse_unary(self) -> float:
++        tok = self.peek()
++        if tok is not None and tok[0] == "OP" and tok[1] in ("+", "-"):
++            self.consume()
++            val = self.parse_unary()
++            return val if tok[1] == "+" else -val
++        return self.parse_power()
++
++    def parse_power(self) -> float:
++        base = self.parse_primary()
++        tok = self.peek()
++        if tok == ("OP", "**"):
++            self.consume()
++            exponent = self.parse_unary()
++            return base ** exponent
++        return base
++
++    def parse_primary(self) -> float:
++        tok = self.peek()
++        if tok is None:
++            raise SyntaxError("Unexpected end of expression")
++        kind, val = tok
++        if kind == "NUM":
++            self.consume()
++            return float(val)
++        if kind == "IDENT":
++            self.consume()
++            if val not in self.env:
++                raise NameError(f"Unknown variable: {val}")
++            return float(self.env[val])
++        if kind == "OP" and val == "(":
++            self.consume()
++            inner = self.parse_expr()
++            closing = self.peek()
++            if closing != ("OP", ")"):
++                raise SyntaxError("Missing closing parenthesis")
++            self.consume()
++            return inner
++        raise SyntaxError(f"Unexpected token: {val!r}")
++
++
++def evaluate(expr: str, env: dict[str, float] | None = None) -> float:
++    tokens = _tokenize(expr)
++    if not tokens:
++        raise SyntaxError("Empty expression")
++    parser = _Parser(tokens, env or {})
++    result = parser.parse_expr()
++    tok = parser.peek()
++    if tok is not None:
++        raise SyntaxError(f"Unexpected trailing token: {tok[1]!r}")
++    return float(result)

@@ -1,0 +1,308 @@
+diff --git a/cfgloader/interpolate.py b/cfgloader/interpolate.py
+index 4020927..424b5ae 100755
+--- a/cfgloader/interpolate.py
++++ b/cfgloader/interpolate.py
+@@ -1,43 +1,147 @@
+-"""Config variable interpolation. See DESIGN.md."""
+-
+-from __future__ import annotations
+-
+-import re
+-from typing import Any
+-
+-
+-class ConfigError(Exception):
+-    pass
+-
+-
+-class ConfigCycleError(ConfigError):
+-    pass
+-
+-
+-_REF_RE = re.compile(r"\$\{([^}]+)\}")
+-
+-
+-def interpolate_config(root: dict[str, Any], env: dict[str, str] | None = None) -> dict[str, Any]:
+-    env_map = env or {}
+-
+-    def _lookup(expr: str) -> Any:
+-        if expr.startswith("ENV:"):
+-            var = expr[4:]
+-            if var not in env_map:
+-                raise ConfigError(f"Missing env var {var}")
+-            return env_map[var]
+-        cur: Any = root
+-        for part in expr.split("."):
+-            if not isinstance(cur, dict) or part not in cur:
+-                raise ConfigError(f"Missing config key {expr}")
+-            cur = cur[part]
+-        return cur
+-
+-    def _walk(val: Any) -> Any:
+-        if isinstance(val, dict):
+-            return {k: _walk(v) for k, v in val.items()}
+-        if isinstance(val, str):
+-            return _REF_RE.sub(lambda m: str(_lookup(m.group(1))), val)
+-        return val
+-
+-    return _walk(root)
++"""Config variable interpolation. See DESIGN.md."""
++
++from __future__ import annotations
++
++import re
++from typing import Any
++
++
++class ConfigError(Exception):
++    pass
++
++
++class ConfigCycleError(ConfigError):
++    pass
++
++
++_REF_RE = re.compile(r"\$\{([^}]+)\}")
++
++#: Prefix marking a reference into the ``env`` mapping.
++_ENV_PREFIX = "ENV:"
++
++#: Separator introducing a default value for an ``ENV:`` reference.
++_DEFAULT_SEP = ":-"
++
++
++def _scan(text: str) -> list[tuple[str, str]]:
++    """Split ``text`` into a list of ``("text", literal)`` / ``("ref", expr)``.
++
++    A run of ``$`` immediately before ``{`` is handled by parity: an even
++    number of ``$`` means the final ``${`` opens a reference (the preceding
++    ``$`` pairs collapse to literal ``$`` characters), an odd number means the
++    ``${`` is escaped and renders literally.  So ``$${x}`` -> literal
++    ``${x}``, ``$$${x}`` -> literal ``$`` followed by the reference ``x``.
++    """
++    parts: list[tuple[str, str]] = []
++    buf: list[str] = []
++    i = 0
++    n = len(text)
++
++    while i < n:
++        if text[i] != "$":
++            buf.append(text[i])
++            i += 1
++            continue
++
++        # Count the run of '$' characters starting at i.
++        j = i
++        while j < n and text[j] == "$":
++            j += 1
++        run = j - i
++
++        if j < n and text[j] == "{":
++            buf.append("$" * (run // 2))
++            if run % 2 == 0:
++                end = text.find("}", j + 1)
++                if end == -1:
++                    # Unterminated reference: treat the remainder as literal.
++                    buf.append(text[j:])
++                    break
++                if buf:
++                    parts.append(("text", "".join(buf)))
++                    buf = []
++                parts.append(("ref", text[j + 1 : end]))
++                i = end + 1
++            else:
++                # Escaped: the final '${' renders literally.
++                buf.append("${")
++                i = j + 1
++            continue
++
++        buf.append("$" * run)
++        i = j
++
++    if buf:
++        parts.append(("text", "".join(buf)))
++    return parts
++
++
++def _has_ref(text: str) -> bool:
++    """True if ``text`` contains at least one (non-escaped) reference."""
++    return any(kind == "ref" for kind, _ in _scan(text))
++
++
++def interpolate_config(root: dict[str, Any], env: dict[str, str] | None = None) -> dict[str, Any]:
++    """Interpolate every string in ``root`` (nested dicts and lists included).
++
++    ``root`` is never mutated; a fresh structure is returned.
++    """
++    env_map: dict[str, str] = env if env is not None else {}
++
++    def _lookup(expr: str) -> Any:
++        """Resolve a single reference body to its raw (un-interpolated) value."""
++        if expr.startswith(_ENV_PREFIX):
++            remainder = expr[len(_ENV_PREFIX) :]
++            var, sep, default = remainder.partition(_DEFAULT_SEP)
++            if var in env_map:
++                return env_map[var]
++            if sep:
++                return default
++            raise ConfigError(f"Missing env var {var}")
++
++        cur: Any = root
++        for part in expr.split("."):
++            if not isinstance(cur, dict) or part not in cur:
++                raise ConfigError(f"Missing config key {expr}")
++            cur = cur[part]
++        return cur
++
++    def _resolve_expr(expr: str, stack: tuple[str, ...]) -> Any:
++        """Resolve ``expr`` transitively, guarding against reference cycles."""
++        if expr in stack:
++            chain = " -> ".join(stack + (expr,))
++            raise ConfigCycleError(f"Circular reference detected: {chain}")
++
++        value = _lookup(expr)
++        if isinstance(value, str) and _has_ref(value):
++            return _interpolate_str(value, stack + (expr,))
++        return value
++
++    def _interpolate_str(text: str, stack: tuple[str, ...]) -> Any:
++        """Interpolate a single string, preserving native types for whole values."""
++        parts = _scan(text)
++        if not parts:
++            return text
++
++        # Whole-value reference: keep the resolved value's native Python type.
++        if len(parts) == 1 and parts[0][0] == "ref":
++            return _walk(_resolve_expr(parts[0][1], stack))
++
++        out: list[str] = []
++        for kind, payload in parts:
++            if kind == "text":
++                out.append(payload)
++            else:
++                out.append(str(_resolve_expr(payload, stack)))
++        return "".join(out)
++
++    def _walk(val: Any) -> Any:
++        if isinstance(val, dict):
++            return {k: _walk(v) for k, v in val.items()}
++        if isinstance(val, list):
++            return [_walk(v) for v in val]
++        if isinstance(val, str):
++            return _interpolate_str(val, ())
++        return val
++
++    return _walk(root)
+diff --git a/cfgloader/loader.py b/cfgloader/loader.py
+index ab8c646..1641532 100755
+--- a/cfgloader/loader.py
++++ b/cfgloader/loader.py
+@@ -1,18 +1,26 @@
+-"""Top-level config loading pipeline."""
+-
+-from __future__ import annotations
+-
+-from typing import Any
+-
+-from .interpolate import interpolate_config
+-from .merge import deep_merge
+-
+-
+-def load_config(
+-    layers: list[dict[str, Any]],
+-    env: dict[str, str] | None = None,
+-) -> dict[str, Any]:
+-    merged: dict[str, Any] = {}
+-    for layer in layers:
+-        merged = deep_merge(merged, layer)
+-    return interpolate_config(merged, env=env)
++"""Top-level config loading pipeline."""
++
++from __future__ import annotations
++
++from typing import Any
++
++from .interpolate import interpolate_config
++from .merge import deep_merge
++
++
++def load_config(
++    layers: list[dict[str, Any]] | None,
++    env: dict[str, str] | None = None,
++) -> dict[str, Any]:
++    """Merge ``layers`` left-to-right and interpolate the result.
++
++    Raises ``ValueError`` when no layers are supplied.  The caller's layer
++    dicts are never mutated nor aliased into the returned config.
++    """
++    if not layers:
++        raise ValueError("load_config() requires at least one config layer")
++
++    merged: dict[str, Any] = {}
++    for layer in layers:
++        merged = deep_merge(merged, layer)
++    return interpolate_config(merged, env=env)
+diff --git a/cfgloader/merge.py b/cfgloader/merge.py
+index 7400d12..cc33018 100755
+--- a/cfgloader/merge.py
++++ b/cfgloader/merge.py
+@@ -1,11 +1,48 @@
+-"""Layered dictionary merging. See DESIGN.md."""
+-
+-from __future__ import annotations
+-
+-from typing import Any
+-
+-
+-def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+-    merged = dict(base)
+-    merged.update(override)
+-    return merged
++"""Layered dictionary merging. See DESIGN.md."""
++
++from __future__ import annotations
++
++from typing import Any
++
++#: Sentinel value used in an override layer to remove a key from the result.
++DELETE = "__DELETE__"
++
++
++def _deep_copy(value: Any) -> Any:
++    """Return a defensive copy of ``value``.
++
++    Nested ``dict`` and ``list`` containers are copied recursively so that the
++    result never shares mutable state with the source.  Scalars (and any other
++    immutable/unknown objects) are passed through unchanged.
++    """
++    if isinstance(value, dict):
++        return {k: _deep_copy(v) for k, v in value.items()}
++    if isinstance(value, list):
++        return [_deep_copy(v) for v in value]
++    return value
++
++
++def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
++    """Recursively merge ``override`` on top of ``base``.
++
++    * Nested dicts present on both sides are merged recursively.
++    * Lists and scalars from ``override`` replace the value from ``base``.
++    * A key mapped to ``"__DELETE__"`` in ``override`` is omitted from the
++      result (whether or not it existed in ``base``).
++    * Neither ``base`` nor ``override`` is mutated, at any depth, and the
++      returned structure shares no containers with either input.
++    """
++    merged: dict[str, Any] = _deep_copy(base)
++
++    for key, value in override.items():
++        if isinstance(value, str) and value == DELETE:
++            merged.pop(key, None)
++            continue
++
++        existing = merged.get(key)
++        if isinstance(existing, dict) and isinstance(value, dict):
++            merged[key] = deep_merge(existing, value)
++        else:
++            merged[key] = _deep_copy(value)
++
++    return merged

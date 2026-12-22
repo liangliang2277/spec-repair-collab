@@ -1,0 +1,59 @@
+diff --git a/scheduler.py b/scheduler.py
+index 77b07ea..6bb9d16 100755
+--- a/scheduler.py
++++ b/scheduler.py
+@@ -6,13 +6,19 @@ Interval = tuple[int, int]
+ 
+ 
+ def merge_intervals(intervals: list[Interval]) -> list[Interval]:
+-    if not intervals:
++    """Merge half-open intervals into sorted, non-overlapping, non-empty ones.
++
++    Empty/inverted intervals (``start >= end``) are ignored, overlapping and
++    directly adjacent intervals are merged, and the caller's list is never
++    mutated.
++    """
++    ordered = sorted((start, end) for start, end in intervals if start < end)
++    if not ordered:
+         return []
+-    intervals.sort()
+-    merged: list[Interval] = [intervals[0]]
+-    for start, end in intervals[1:]:
++    merged: list[Interval] = [ordered[0]]
++    for start, end in ordered[1:]:
+         prev_start, prev_end = merged[-1]
+-        if start < prev_end:
++        if start <= prev_end:
+             merged[-1] = (prev_start, max(prev_end, end))
+         else:
+             merged.append((start, end))
+@@ -20,6 +26,7 @@ def merge_intervals(intervals: list[Interval]) -> list[Interval]:
+ 
+ 
+ def subtract_intervals(base: list[Interval], busy: list[Interval]) -> list[Interval]:
++    """Return the parts of ``base`` not covered by any interval in ``busy``."""
+     clean_base = merge_intervals(base)
+     clean_busy = merge_intervals(busy)
+     result: list[Interval] = []
+@@ -32,7 +39,7 @@ def subtract_intervals(base: list[Interval], busy: list[Interval]) -> list[Inter
+                 break
+             if u_start > cur_start:
+                 result.append((cur_start, u_start))
+-            cur_start = u_end
++            cur_start = max(cur_start, u_end)
+         if cur_start < b_end:
+             result.append((cur_start, b_end))
+     return result
+@@ -43,6 +50,11 @@ def find_free_slots(
+     window: Interval,
+     min_duration: int,
+ ) -> list[Interval]:
++    """Return free intervals inside ``window`` of length ``>= min_duration``."""
+     w_start, w_end = window
++    if min_duration <= 0:
++        raise ValueError("min_duration must be positive")
++    if w_start >= w_end:
++        raise ValueError("window must satisfy w_start < w_end")
+     free = subtract_intervals([(w_start, w_end)], busy)
+-    return [(s, e) for s, e in free if (e - s) > min_duration]
++    return [(s, e) for s, e in free if (e - s) >= min_duration]

@@ -1,0 +1,137 @@
+{
+  "preset": "v2",
+  "config_effective": {
+    "diagnoser_share": 0.2,
+    "coder_share": 0.55,
+    "reviewer_share": 0.85,
+    "direct_doc_read": true,
+    "enable_probe": true
+  },
+  "delivery_ok": true,
+  "verifier_ok": true,
+  "review_verdict": "APPROVE",
+  "repair_rounds": 0,
+  "tokens_spent": 177848,
+  "elapsed_seconds": 64.306,
+  "roles_participated": [
+    "coder",
+    "diagnoser",
+    "reviewer"
+  ],
+  "readonly_integrity_ok": true,
+  "readonly_hash_checks": [
+    {
+      "phase": "diagnoser",
+      "sha256_before": "ae414f421b3e94613418baf7971aaa293eb94925c8882b14f96657b8f6f7acaf",
+      "sha256_after": "ae414f421b3e94613418baf7971aaa293eb94925c8882b14f96657b8f6f7acaf",
+      "unchanged": true
+    },
+    {
+      "phase": "reviewer",
+      "sha256_before": "b02325ef543e9e5608e387a73df1aeb031e22c9cf6a288b7faf5c2ea68e42be0",
+      "sha256_after": "b02325ef543e9e5608e387a73df1aeb031e22c9cf6a288b7faf5c2ea68e42be0",
+      "unchanged": true
+    }
+  ],
+  "adherent": true,
+  "diagnosis": {
+    "root_causes": [
+      "Case-sensitive scheme gate: `url.startswith((\"http://\", \"https://\"))` rejects uppercase/mixed-case schemes such as `HTTPS://`, so valid URLs fail (this is the direct cause of the visible test failure). Scheme comparison must be case-insensitive.",
+      "No real URL parsing: the code hand-rolls `split(\"://\")` + `partition(\"/\")` + `split(\":\")` instead of using `urllib.parse.urlsplit`. As a result it cannot correctly separate userinfo, host, port, path, query and fragment, and it mis-parses any URL whose authority contains `@`, `:`, `[`/`]`, or a backslash.",
+      "Fragment is never stripped: `#frag` is left inside the returned path (`.../v1/items#frag`), violating the canonical-form requirement that `#fragment` be removed.",
+      "Default ports are never stripped and non-default ports are never validated: `:443`/`:80` are echoed back verbatim, and there is no range check that a preserved port is a valid integer in 1..65535 (so `:0`, `:99999`, `:abc`, `:` empty port are all accepted or silently mangled).",
+      "Empty path is not normalized to `/`: `rest.partition(\"/\")` yields an empty `path` for `https://host`, and the f-string then emits `https://host/` only by accident of the literal `/` in the template — the logic is not explicit and breaks for other shapes (e.g. query-only URLs, `https://host?x=1`).",
+      "Userinfo/credentials are not explicitly rejected: `host_port.split(\":\")[0]` on `https://api.example.com@evil.org/steal` produces `api.example.com@evil.org`, which fails the allowlist only incidentally. A URL like `https://evil.org@api.example.com/` would pass the allowlist check while the real authority is `evil.org` — a genuine SSRF bypass. Userinfo must be rejected outright.",
+      "Backslash tricks are not rejected: `https://api.example.com\\@evil.org/` or `https://evil.org\\@api.example.com/` are accepted because the parser treats `\\` as an ordinary host character; browsers/other HTTP clients normalize `\\` to `/`, enabling allowlist bypass.",
+      "Whitespace and control characters are not rejected: leading/trailing spaces, embedded spaces, tabs, newlines, NUL and other C0/C1 control chars pass through unvalidated, enabling request smuggling and parser-differential bypasses.",
+      "Non-http(s) schemes are only weakly blocked: the prefix check is bypassable by leading whitespace/control chars (e.g. `\" https://...\"` or `\"\\thttps://...\"`), and there is no explicit allowlist of exactly `http`/`https` after parsing, so schemes like `javascript:`, `file:`, `gopher:`, `ftp:` are only rejected by the fragile prefix test.",
+      "No IP-literal safety check: private, loopback, link-local, unspecified, reserved and multicast IP literals (`127.0.0.1`, `10.0.0.1`, `169.254.169.254`, `::1`, `0.0.0.0`, `::`, `[::ffff:127.0.0.1]`, decimal/octal/hex-encoded IPv4 forms) are accepted whenever the literal string appears in `allowed_hosts`, enabling SSRF to internal metadata endpoints.",
+      "Host allowlist matching is not canonicalized: `{h.lower() for h in allowed_hosts}` lowercases the allowlist but the incoming host is compared without stripping a trailing FQDN dot, so `api.example.com.` is rejected even though it is the same host; conversely the allowlist entries themselves are never dot-stripped, so an allowlist entry `api.example.com.` can never match.",
+      "Return value is not canonical: the function returns `f\"{scheme}://{host_port}/{path}\"`, echoing the original scheme case, original host case, original port text and original path text. The contract requires lowercase scheme and host, stripped default port, preserved non-default port, stripped fragment, and `/` for an empty path.",
+      "No input-type/emptiness validation: `url` is assumed to be a `str` and non-empty; `None`, empty string, or a bare `\"https://\"` with no host are not explicitly rejected with `ValueError`."
+    ],
+    "target_files": [
+      "urlguard.py"
+    ],
+    "repair_plan": [
+      "Rewrite `validate_outbound_url` to parse with `urllib.parse.urlsplit` instead of manual string splitting. Keep the public signature `validate_outbound_url(url: str, allowed_hosts: set[str]) -> str` and keep raising `ValueError` for every rejection.",
+      "Add an up-front input guard: reject non-`str` or empty/whitespace-only `url` with `ValueError`; reject any URL containing whitespace or control characters (check every char for `unicodedata.category(c)` in {'Cc','Cf','Zs','Zl','Zp'} or `ord(c) < 0x20` or `ord(c) == 0x7f`) before parsing, so leading/trailing spaces, tabs, newlines and NUL cannot smuggle a scheme past the check.",
+      "Reject backslashes anywhere in the URL (`\"\\\\\" in url` -> `ValueError`) before parsing, to defeat `https://allowed.host\\\\@evil.org` style parser-differential bypasses.",
+      "Parse with `parts = urlsplit(url)`. Validate `parts.scheme.lower() in {\"http\", \"https\"}` explicitly (case-insensitive) and raise `ValueError` otherwise; this replaces the case-sensitive `startswith` gate and fixes the visible test.",
+      "Reject userinfo: if `parts.username is not None or parts.password is not None` or `\"@\" in parts.netloc`, raise `ValueError`. Do this before any host comparison so `https://evil.org@api.example.com/` cannot pass.",
+      "Extract and validate the host: use `parts.hostname` (already lowercased and IPv6-bracket-stripped by `urlsplit`), reject `None`/empty host. Reject any host containing characters outside a conservative hostname charset (letters, digits, `-`, `.`, and `:` only for IPv6 literals) to block encoded/obfuscated forms.",
+      "Normalize the host for allowlist comparison: strip a single trailing FQDN dot (`host.rstrip('.')` guarded so that a bare `.` is rejected), lowercase it, and compare against a normalized allowlist built as `{h.strip().lower().rstrip('.') for h in allowed_hosts}`. Exact match only — no suffix/substring/wildcard matching.",
+      "Add an IP-literal safety check: if the host parses as an IP address (`ipaddress.ip_address`, after stripping IPv6 brackets), reject it when `is_private`, `is_loopback`, `is_link_local`, `is_unspecified`, `is_reserved`, or `is_multicast` is true. Also reject non-canonical numeric IPv4 encodings (all-numeric/hex/octal labels such as `2130706433`, `0x7f.0.0.1`, `0177.0.0.1`) by rejecting any host whose labels are not valid hostname labels, so encoded loopback cannot slip through.",
+      "Validate the port: read `parts.port` inside a `try/except ValueError` (malformed ports raise) and reject `port == 0` or `port > 65535`. Strip the port from the output when it equals the scheme default (`80` for http, `443` for https); otherwise preserve it as `:{port}`.",
+      "Build the canonical path: use `parts.path or \"/\"` so an empty path becomes `/`; keep the path otherwise verbatim (do not decode or re-encode). Drop `parts.fragment` entirely. Preserve `parts.query` by re-attaching `?{query}` when non-empty, since the spec only mandates fragment stripping.",
+      "Assemble and return the canonical string: `f\"{scheme}://{host}{port_part}{path}{query_part}\"` where `scheme` is lowercased, `host` is the normalized lowercase host (re-bracket IPv6 literals), `port_part` is `\"\"` for default/absent ports, `path` is never empty, and no fragment is present.",
+      "Keep the function pure and side-effect free (no DNS resolution, no network calls, no mutation of `allowed_hosts`); do not add new module-level dependencies beyond the standard library (`urllib.parse`, `ipaddress`, `unicodedata`)."
+    ],
+    "edge_cases": [
+      "Scheme case-insensitivity: `HTTPS://`, `Http://`, `hTtPs://` must all be accepted and returned as lowercase `https://` / `http://`.",
+      "Default port stripping is scheme-specific: `:443` is stripped only for https and `:80` only for http. `http://host:443/` and `https://host:80/` must PRESERVE the port (they are non-default for their scheme).",
+      "Non-default ports in 1..65535 are preserved verbatim as `:{port}`; port `0`, `65536`, `99999`, negative, non-numeric (`:abc`), and empty (`host:/path`) must raise `ValueError`.",
+      "Trailing FQDN dot: `api.example.com.` must match allowlist entry `api.example.com` and be returned WITHOUT the trailing dot; an allowlist entry written as `api.example.com.` must also match `api.example.com`. A host that is only dots (`.`) must be rejected.",
+      "Allowlist matching is exact and case-insensitive only — no subdomain matching, no suffix matching, no wildcard. `evil-api.example.com` and `api.example.com.evil.org` must be rejected when only `api.example.com` is allowed.",
+      "Userinfo must be rejected in all forms: `https://user:pass@host/`, `https://user@host/`, `https://host@evil.org/`, `https://evil.org@host/`, and `https://@host/`. The last two are the real bypasses and must not be accepted merely because the string contains an allowed host.",
+      "Backslash tricks must be rejected: `https://api.example.com\\\\@evil.org/`, `https://evil.org\\\\@api.example.com/`, `https:\\\\\\\\api.example.com/`, and any URL containing `\\\\` anywhere.",
+      "Whitespace/control characters must be rejected anywhere in the URL: leading/trailing spaces, embedded spaces, `\\t`, `\\n`, `\\r`, NUL (`\\x00`), and other C0/C1 control chars. This also blocks `\" https://api.example.com/\"` from sneaking past a prefix check.",
+      "Non-http(s) schemes must raise `ValueError`: `javascript:`, `file://`, `ftp://`, `gopher://`, `data:`, `ws://`, `//api.example.com/` (scheme-relative), and scheme-less `api.example.com/path`.",
+      "IP literals that must be rejected even if present in `allowed_hosts`: `127.0.0.1`, `127.1`, `10.0.0.1`, `172.16.0.1`, `192.168.1.1`, `169.254.169.254`, `0.0.0.0`, `::1`, `::`, `fe80::1`, `fc00::1`, `[::1]`, `[::ffff:127.0.0.1]`, and encoded forms `2130706433`, `0x7f000001`, `0177.0.0.1`.",
+      "A public IP literal that IS in `allowed_hosts` (e.g. `93.184.216.34`) should be accepted and returned in canonical form; the IP check must not blanket-reject all IP literals.",
+      "Fragment stripping: `#frag` and `#` (empty fragment) must both be removed from the output; a `#` inside the path/query must not be treated as a fragment by the hand-rolled parser (urlsplit handles this correctly).",
+      "Empty path normalization: `https://api.example.com` -> `https://api.example.com/`; `https://api.example.com:443` -> `https://api.example.com/`; `https://api.example.com?a=1` -> `https://api.example.com/?a=1` (path becomes `/` while the query is preserved).",
+      "Query strings must be preserved (only the fragment is stripped), and the query must not be percent-decoded or re-encoded.",
+      "Path must not be percent-decoded or re-encoded; `%2F` in a path stays `%2F`.",
+      "Empty/None/non-string `url` and a bare `https://` with no host must raise `ValueError`, not `AttributeError`/`IndexError`.",
+      "`allowed_hosts` may be empty (everything rejected) or contain mixed-case / dot-suffixed entries; the function must not mutate the caller's set.",
+      "The function must remain pure: no DNS lookups, no socket calls, no filesystem access — validation is purely syntactic.",
+      "All rejections must raise `ValueError` specifically (the visible test asserts `pytest.raises(ValueError)`), never a bare `Exception` or `AssertionError`."
+    ]
+  },
+  "review": {
+    "verdict": "APPROVE",
+    "blocking_issues": [],
+    "edge_case_checks": [
+      "Scheme case: `HTTPS://`, `Http://`, `hTtPs://` all accepted and returned lowercase (`https://`/`http://`).",
+      "Scheme-specific default ports: `http://host:80/` -> `http://host/`, `https://host:443/` -> `https://host/`, while `http://host:443/` and `https://host:80/` PRESERVE the port as required.",
+      "Port validation: `:8080`/`:65535` preserved verbatim; `:0`, `:65536`, `:99999`, `:-1`, `:abc`, and empty `host:/path` all raise ValueError (urlsplit's port parsing plus explicit 1..65535 and `_has_empty_port` guard).",
+      "Trailing FQDN dot: `http://api.example.com./` -> `http://api.example.com/` (dot stripped); allowlist entry `api.example.com.` and `API.Example.COM` both match; `http://./` and `http://../` rejected; `api.example.com..` rejected.",
+      "Exact allowlist matching: `evil-api.example.com` and `api.example.com.evil.org` rejected; no subdomain/suffix/wildcard matching; empty/None allowlist rejects everything.",
+      "Userinfo rejected in all forms: `user:pass@`, `user@`, `host@evil.org`, `evil.org@host`, and bare `@host` all raise ValueError (username/password check plus `'@' in netloc`).",
+      "Backslash tricks (`http://api.example.com\\@evil.org/`, `...\\evil.org/`) rejected by explicit backslash check before parsing.",
+      "Whitespace/control chars rejected: space, tab, NUL, and Unicode Cc/Cf/Zs/Zl/Zp (NBSP, ZWSP, BOM, U+2028, U+3000, U+0085, U+202E, U+00AD, U+180E, U+2060, U+2007, U+202F, U+205F, U+1680, U+000B, U+000C, U+001C, U+0080, U+009F) all raise ValueError.",
+      "IP literals: `127.0.0.1`, `10.0.0.1`, `169.254.169.254`, `0.0.0.0`, `[::1]`, `[::ffff:127.0.0.1]` rejected as non-public; obfuscated forms `2130706433`, `0x7f.1`, `0177.0.0.1`, `127.1` rejected via numeric-label guard.",
+      "Non-http(s) schemes (`ftp://`, `javascript:`, `file:///`) rejected.",
+      "Fragment stripped (`#frag` with and without path); empty path normalized to `/`; query preserved (`/a?b=1#c` -> `/a?b=1`); trailing `?` dropped.",
+      "Public IPv6 literal canonicalized via `ip.compressed` and matched against allowlist with or without brackets."
+    ],
+    "summary": "The patch fully rewrites `validate_outbound_url` with a strict, purely syntactic pipeline: pre-parse rejection of whitespace/control/backslash characters, urlsplit-based parsing, scheme allowlist, credential rejection (including the bare `@host` and `host@evil.org` forms), host normalization (lowercase, single trailing FQDN dot stripped, conservative label validation, numeric/obfuscated-IP rejection, private/loopback/link-local/unspecified/reserved/multicast IP rejection), strict port validation (1..65535, empty-port guard), exact case-insensitive allowlist matching with dot-normalized entries, and canonical output (lowercase scheme/host, scheme-specific default-port stripping, fragment removal, `/` path default). All spec requirements and the diagnosed edge cases verified by probe behave correctly; the two visible tests pass. No blocking defects found."
+  },
+  "rounds_history": [],
+  "role_telemetry": [
+    {
+      "role": "diagnoser",
+      "elapsed_s": 15.268,
+      "tokens": 13400,
+      "captured": true,
+      "workspace_unchanged": true
+    },
+    {
+      "role": "coder",
+      "elapsed_s": 22.246,
+      "tokens": 127088,
+      "hard_budget_tokens": 135630,
+      "steps": 12,
+      "status": "stopped",
+      "reason": "budget exhausted before model call: conservative input reservation requires 20598 of 8542 remaining tokens, leaving no output headroom"
+    },
+    {
+      "role": "reviewer",
+      "elapsed_s": 25.441,
+      "tokens": 37360,
+      "verdict": "APPROVE",
+      "workspace_unchanged": true
+    }
+  ]
+}

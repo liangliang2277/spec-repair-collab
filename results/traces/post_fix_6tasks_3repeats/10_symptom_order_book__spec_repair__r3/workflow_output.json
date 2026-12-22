@@ -1,0 +1,132 @@
+{
+  "preset": "v2",
+  "config_effective": {
+    "diagnoser_share": 0.2,
+    "coder_share": 0.55,
+    "reviewer_share": 0.85,
+    "direct_doc_read": true,
+    "enable_probe": true
+  },
+  "delivery_ok": true,
+  "verifier_ok": true,
+  "review_verdict": "APPROVE",
+  "repair_rounds": 0,
+  "tokens_spent": 145185,
+  "elapsed_seconds": 57.437,
+  "roles_participated": [
+    "coder",
+    "diagnoser",
+    "reviewer"
+  ],
+  "readonly_integrity_ok": true,
+  "readonly_hash_checks": [
+    {
+      "phase": "diagnoser",
+      "sha256_before": "7abc12edacd8e378ec2dee3a1ceb5aa6f5296fd69c8c0818de37c0106bcc706f",
+      "sha256_after": "7abc12edacd8e378ec2dee3a1ceb5aa6f5296fd69c8c0818de37c0106bcc706f",
+      "unchanged": true
+    },
+    {
+      "phase": "reviewer",
+      "sha256_before": "2eaf7d5364c45b37e1b840128fc13b0ca7bbacc9e04790dec2d78aeebe74be28",
+      "sha256_after": "2eaf7d5364c45b37e1b840128fc13b0ca7bbacc9e04790dec2d78aeebe74be28",
+      "unchanged": true
+    }
+  ],
+  "adherent": true,
+  "diagnosis": {
+    "root_causes": [
+      "MAKER PRICING VIOLATION (orderbook/book.py, both branches): Trade(price_ticks=order.price_ticks) uses the INCOMING TAKER's price instead of the resting maker's price. SPEC §2 requires every trade to execute at the resting maker's price_ticks. This is the direct cause of the visible failure (105 instead of 100) and affects both the BUY branch (line 30) and the SELL branch (line 49).",
+      "NO PRICE-TIME PRIORITY / FIFO TIE-BREAK: the book is kept as a plain list and re-sorted on every submit with key=lambda o: o.price_ticks (asks) and key=lambda o: -o.price_ticks (bids). Python's sort is stable, so ties are only accidentally ordered by list position, and the list position is corrupted by the wrong-side append bug below; the arrival sequence field `order.seq` is assigned but never used for ordering. SPEC §2 requires highest bid / lowest ask first with ties broken by earliest arrival sequence (FIFO).",
+      "WRONG-SIDE RESTING APPEND (orderbook/book.py line 58): in the SELL branch, an unfilled GTC remainder is appended to self.asks — correct — but the BUY branch (line 39) appends to self.bids, also correct; however the SELL branch's matching loop pops from self.bids and the BUY branch pops from self.asks, so the two branches are internally consistent, BUT the SELL branch appends the remainder to self.asks while the sort at line 41 sorts self.bids — meaning the newly appended ask is never re-sorted into the ask book, and the ask book is never sorted at all in the SELL branch. Combined with the BUY branch sorting only self.asks, the two books are sorted lazily and inconsistently, so best-price selection can be wrong after a SELL rests.",
+      "MISSING ORDER VALIDATION (orderbook/book.py submit): SPEC §1 requires side in {'BUY','SELL'}, price_ticks > 0 (int), qty > 0 (int), time_in_force in {'GTC','IOC','FOK'}, and duplicate order_id raising ValueError. None of these checks exist. `self._seen_ids` is populated (line 18) but never consulted, so duplicate order_ids are silently accepted; an invalid side silently falls into the SELL branch; non-positive price/qty and unknown time_in_force are accepted.",
+      "MISSING SELF-TRADE PREVENTION (SPEC §3): there is no account_id comparison anywhere. An incoming order that crosses a resting order of the same account_id currently produces a trade instead of cancelling the resting order and continuing to match the next eligible resting order.",
+      "MISSING IOC SEMANTICS (SPEC §4): the code only rests remainders when time_in_force == 'GTC' (lines 38 and 57), so IOC remainders are dropped — that part is accidentally correct — but there is no explicit IOC handling and no distinction from FOK; the intent is unexpressed and fragile. More importantly, FOK is treated identically to IOC (partial fills are executed and the remainder silently dropped), violating FOK's all-or-nothing atomicity.",
+      "MISSING FOK ALL-OR-NOTHING ATOMICITY (SPEC §4): FOK must pre-check that the full qty can be filled immediately against eligible resting orders (excluding same-account resting orders, which must NOT be cancelled if the FOK aborts) and, if not, produce ZERO trades and leave the book 100% unchanged. Currently a FOK order partially fills and mutates the book (maker qty reduced, makers popped), and any self-trade cancellation would also mutate state.",
+      "CANCEL_ORDER DOES NOT TRACK ACTIVE STATE (SPEC §5): cancel_order scans bids then asks and returns True on first match, which is correct for active resting orders, but there is no record of filled/cancelled order ids, so a partially-filled maker that was popped, or an order id that was fully filled, is indistinguishable from unknown — acceptable for the return value, but the method also cannot distinguish an order that is resting on the wrong side due to the append bug. Additionally, cancel_order never removes the id from _seen_ids, which is correct (ids must stay reserved for duplicate detection), but this invariant is undocumented and untested.",
+      "MUTATION OF CALLER-OWNED ORDER OBJECTS: submit() mutates the caller's Order in place (order.seq, order.qty decremented by fills). A partially filled IOC/FOK order is returned to the caller with a reduced qty, and a FOK that must abort cannot be rolled back because the original qty has already been consumed. This makes the FOK atomicity requirement impossible to implement without either snapshotting qty or working on a local remaining-quantity variable."
+    ],
+    "target_files": [
+      "orderbook/book.py",
+      "orderbook/models.py"
+    ],
+    "repair_plan": [
+      "In orderbook/book.py, add a validation helper (e.g. _validate(order)) called at the top of submit() BEFORE any state mutation: raise ValueError if order.side not in {'BUY','SELL'}, if not isinstance(order.price_ticks, int) or isinstance(order.price_ticks, bool) or order.price_ticks <= 0, if not isinstance(order.qty, int) or isinstance(order.qty, bool) or order.qty <= 0, if order.time_in_force not in {'GTC','IOC','FOK'}, or if order.order_id in self._seen_ids (duplicate). Validate before incrementing _seq / adding to _seen_ids so a rejected order leaves the book untouched.",
+      "Replace the ad-hoc list sorting with deterministic price-time ordering: define a key for asks = (price_ticks, seq) ascending and for bids = (-price_ticks, seq) ascending, and sort the relevant book before matching (or keep the books sorted on insert). This makes FIFO tie-breaking explicit via order.seq rather than relying on list position and Python's sort stability.",
+      "Fix maker pricing in BOTH branches: Trade(price_ticks=maker.price_ticks, ...) instead of order.price_ticks. maker_order_id must be the resting order's id and taker_order_id the incoming order's id (already correct).",
+      "Introduce a local `remaining = order.qty` working variable for the matching loop instead of decrementing order.qty directly, so the incoming order's original qty is preserved for FOK pre-checks and for rollback-free abort; only assign order.qty = remaining at the end for GTC resting.",
+      "Implement self-trade prevention inside the matching loop: when the best resting order has the same account_id as the incoming order, do NOT trade — remove that resting order from the book (cancel it) and continue the loop against the next eligible resting order, without consuming any of the incoming order's quantity.",
+      "Implement FOK as a pre-check pass before any mutation: simulate walking the eligible resting orders (best price first, FIFO within price, skipping same-account orders WITHOUT cancelling them) and accumulate available quantity; if the accumulated quantity < order.qty, return [] immediately with the book 100% unchanged (no trades, no cancellations, no seq/seen-id side effects beyond validation). Only if the full qty is available, run the real matching pass (which may then cancel same-account resting orders as it encounters them).",
+      "Implement IOC explicitly: after the matching loop, if time_in_force == 'IOC' and remaining > 0, drop the remainder (do not rest it) — no book mutation for the remainder. Keep GTC as the only TIF that rests a remainder, and rest it on the correct side (BUY remainder -> self.bids, SELL remainder -> self.asks) with its seq preserved so FIFO ordering is correct.",
+      "Keep cancel_order() semantics: return True only when an active resting order was actually removed from bids or asks, False for unknown / already filled / already cancelled ids. Do not remove the id from _seen_ids on cancel (ids stay reserved so re-submission raises ValueError).",
+      "Add a small amount of defensive structure to orderbook/models.py only if needed (e.g. keep Order mutable for seq/qty, keep Trade frozen); no behavioural change required there beyond ensuring the dataclass defaults (time_in_force='GTC', seq=0) remain intact.",
+      "Re-run the visible test plus add/execute ad-hoc checks for: maker pricing on both sides, FIFO tie-break at equal price, multi-level sweep ordering, self-trade cancel-and-continue, FOK abort leaving book byte-identical, IOC remainder dropped, GTC remainder resting on the correct side, duplicate order_id ValueError, and cancel_order True/False cases."
+    ],
+    "edge_cases": [
+      "Trade price must equal the RESTING maker's price_ticks even when the taker's limit price is more aggressive (buy at 105 vs ask 100 -> trade at 100; sell at 95 vs bid 100 -> trade at 100).",
+      "Equal-price resting orders must fill in strict arrival (seq) order — FIFO — for both bids and asks; a later order at the same price must never jump the queue.",
+      "Best-price selection: bids highest price first, asks lowest price first; a sweep across multiple price levels must consume levels in that order and emit one Trade per maker order touched.",
+      "Partial fills: a maker partially filled must remain on the book with reduced qty and its original seq (queue position preserved); a fully filled maker must be removed.",
+      "A single incoming order may generate multiple trades (one per resting order) and the sum of trade qty must equal the filled quantity, never exceeding the incoming order's original qty.",
+      "Self-trade prevention: same account_id crossing must produce NO trade between them, must cancel the resting order, and matching must continue to the next eligible resting order in the same submit() call.",
+      "FOK atomicity: if full qty is not immediately fillable, ZERO trades and the book must be 100% unchanged — including that same-account resting orders must NOT be cancelled during the aborted FOK attempt.",
+      "FOK that IS fully fillable must execute completely (all-or-nothing) and may cancel same-account resting orders it encounters while filling.",
+      "IOC: fills what it can immediately, remainder is cancelled and must NOT rest on the book; IOC with zero fillable quantity returns [] and leaves the book unchanged.",
+      "GTC: unfilled remainder rests on the correct side (BUY remainder -> bids, SELL remainder -> asks) and is immediately matchable by a subsequent crossing order.",
+      "Validation: side must be exactly 'BUY' or 'SELL'; price_ticks and qty must be positive ints (reject 0, negatives, non-ints, and bools); time_in_force must be in {'GTC','IOC','FOK'}; duplicate order_id raises ValueError.",
+      "A rejected (invalid or duplicate) order must not mutate book state, must not consume a sequence number, and must not be added to _seen_ids.",
+      "cancel_order returns True only for an active resting order and removes it; returns False for unknown ids, already-filled ids, and already-cancelled ids (idempotent second cancel returns False).",
+      "Cancelled/filled order ids remain reserved: re-submitting the same order_id must still raise ValueError.",
+      "An order that fully fills on arrival must never rest on the book, and an order that rests must never appear in the trades list as a maker for its own submit call.",
+      "Empty book: submitting a non-crossing order rests it (GTC) or drops it (IOC/FOK) with no trades; submitting a crossing order against an empty book yields no trades.",
+      "Book invariant after every submit: bids and asks must never be crossed (best bid < best ask) once matching completes, and no order may appear in both books or twice in one book."
+    ]
+  },
+  "review": {
+    "verdict": "APPROVE",
+    "blocking_issues": [],
+    "edge_case_checks": [
+      "Maker pricing: BUY 105 vs resting ask 100 -> trade at 100; SELL 95 vs resting bid 100 -> trade at 100 (Trade.price_ticks = maker.price_ticks).",
+      "FIFO at equal price: three asks at 100 (seq 1,2,3) filled by a 5-lot buy -> makers a1(2), a2(2), a3(1) in strict seq order; same verified on the bid side.",
+      "Best-price sweep: asks at 103/101/102 consumed in order 101,102,103 with one Trade per maker; bids at 100/102/101 consumed 102,101,100.",
+      "Partial fill: maker a1 (qty 10, seq 1) partially filled to 6 keeps seq 1 and stays ahead of a2 (seq 2) on the next incoming order.",
+      "Qty conservation: 3 makers x 3 qty vs 7-lot taker -> 3 trades summing to 7, remainder 2 rests; 4 makers x 10 vs 15-lot taker -> 2 trades summing to 15, no negative qty.",
+      "Self-trade prevention: same-account resting ask popped with no trade, matching continues to the next eligible maker in the same submit() call (both GTC and IOC paths).",
+      "FOK atomicity (kill): unfillable FOK returns [] and book is byte-identical (order_id, qty, seq) — same-account resting orders are NOT cancelled, verified with the self-order at top of book and mid-book.",
+      "FOK atomicity (fill): exactly-fillable FOK across a same-account gap fills from the eligible makers only; FOK on empty book and FOK blocked by price boundary both return [] with book unchanged.",
+      "FOK side effects: killed FOK does not consume _seq and does not register order_id in _seen_ids (id remains resubmittable).",
+      "IOC: fills available qty, remainder never rests on the book.",
+      "GTC: unfilled remainder rests with correct seq and is re-sorted into price-time position; cancel_order then returns True.",
+      "cancel_order: True for a resting order, False on second call (already removed) and False for an unknown id.",
+      "Validation: duplicate order_id, invalid side, price_ticks=0, qty=0, time_in_force='DAY', and bool price/qty all raise ValueError before any state mutation (book and _seen_ids unchanged).",
+      "Non-crossing order (buy 100 vs ask 105) produces no trades and rests on its own side without disturbing the opposite book."
+    ],
+    "summary": "The patch fully satisfies SPEC.md. Matching now uses price-time priority keys ((price, seq) for asks, (-price, seq) for bids), trades execute at the resting maker's price_ticks, self-trade prevention cancels the resting same-account order and continues matching, and FOK is genuinely atomic via a read-only _fillable_qty pre-check that skips same-account orders so an aborted FOK leaves the book (including same-account resting orders) untouched. IOC/FOK remainders never rest, GTC remainders do, cancel_order reports accurately, and validation rejects malformed/duplicate orders before any mutation. All 13 probed edge cases behaved correctly; verifier passes."
+  },
+  "rounds_history": [],
+  "role_telemetry": [
+    {
+      "role": "diagnoser",
+      "elapsed_s": 17.097,
+      "tokens": 21502,
+      "captured": true,
+      "workspace_unchanged": true
+    },
+    {
+      "role": "coder",
+      "elapsed_s": 23.332,
+      "tokens": 92350,
+      "hard_budget_tokens": 131173,
+      "steps": 9,
+      "status": "completed",
+      "reason": null
+    },
+    {
+      "role": "reviewer",
+      "elapsed_s": 15.73,
+      "tokens": 31333,
+      "verdict": "APPROVE",
+      "workspace_unchanged": true
+    }
+  ]
+}
