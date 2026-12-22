@@ -81,19 +81,19 @@ def build_reviewer_prompt(
     *,
     enable_probe: bool = True,
 ) -> str:
-    diag_block = (
-        json.dumps(diagnosis, indent=2, ensure_ascii=False)
-        if diagnosis is not None
-        else "{}"
+    edge_cases = (
+        diagnosis.get("edge_cases", []) if isinstance(diagnosis, dict) else []
     )
+    edge_block = json.dumps(edge_cases, ensure_ascii=False)[:1200]
     if enable_probe:
         instructions = (
             "## Instructions\n"
-            "1. Read modified source files and any repository docs (`SPEC.md`, `DESIGN.md`, `ARCHITECTURE.md`) with `file_read`.\n"
-            "2. Actively use `python_probe` to test adversarial boundary inputs, security bypasses, type/rounding edge cases, and state-mutation invariants that visible tests might omit!\n"
-            "3. Return `APPROVE` ONLY if `verifier_ok` is True AND your adversarial probes pass with zero concrete blocking issues. "
-            "Otherwise return `REQUEST_CHANGES` with exact failing probe counterexamples in `blocking_issues`.\n"
-            "4. Submit your verdict via `structured_output`.\n"
+            "1. Be concise and budget-conscious: inspect only what is needed (at most 1-2 `file_read` calls) "
+            "and run at most 1 focused `python_probe` script covering key edge cases.\n"
+            "2. Do NOT loop on extra reads or probes; as soon as your check finishes, IMMEDIATELY call "
+            "`structured_output`.\n"
+            "3. Return `APPROVE` if `verifier_ok` is True and your checks find no concrete blocking bugs. "
+            "Otherwise return `REQUEST_CHANGES` with exact failing counterexamples in `blocking_issues`.\n"
         )
     else:
         # Preserved v1 static-only Reviewer instructions for controlled ablation reproduction.
@@ -108,18 +108,16 @@ def build_reviewer_prompt(
         )
     return (
         "You are the READ-ONLY Adversarial Reviewer in a multi-agent code repair team.\n"
-        "You CANNOT edit files. Your job is to rigorously audit the Coder's patch against the "
-        "specification and try to find edge cases, subtle regressions, or spec violations that "
-        "visible tests might not cover.\n\n"
+        "You CANNOT edit files. Audit the Coder's patch against the specification and edge cases.\n\n"
         "## Task Specification\n"
         f"{task_spec}\n\n"
-        "## Original Diagnosis & Edge Cases\n"
-        f"```json\n{diag_block}\n```\n\n"
+        "## Key Edge Cases from Diagnosis\n"
+        f"```json\n{edge_block}\n```\n\n"
         "## Current Verifier Status\n"
         f"verifier_ok={verifier_ok}\n"
-        f"```\n{verifier_output[:3000]}\n```\n\n"
+        f"```\n{verifier_output[:1500]}\n```\n\n"
         "## Current Git Diff\n"
-        f"```diff\n{diff_text[:6000]}\n```\n\n"
+        f"```diff\n{diff_text[:4000]}\n```\n\n"
         f"{instructions}"
     )
 

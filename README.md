@@ -1,4 +1,4 @@
-# Spec-Repair-Collab: 基于 OpenCollab 的规格驱动多智能体代码修复与对抗评审研究
+# Spec-Repair-Collab: 基于 OpenCollab 的多智能体代码修复与评审实验
 
 本项目基于 [RISE-X-Lab/OpenCollab](https://github.com/RISE-X-Lab/OpenCollab)（`v0.9.6`）构建，面向软件工程多缺陷与跨模块代码修复场景，设计了诊断、编码、验证、评审分工的多智能体工作流（`spec-repair`）。在 13 个自建评测任务上，每种配置重复运行 3 次，记录效果、耗时及估算成本；另进行了 4 组共 24 次运行的逐级配置对照，其中 23 次保留了去敏 trace 与补丁，1 次评测超时。项目还复现并改进了 OpenCollab 内置 Weave 工作流的一个渐进修复问题。
 
@@ -42,11 +42,11 @@ flowchart LR
 
 ```text
 spec-repair-collab/
-├── workflows/spec_repair.py           # @workflow("spec-repair") 核心工作流、v1/v2 预设、隔离探针与 SHA-256 审计
+├── workflows/spec_repair.py           # @workflow("spec-repair") 核心工作流、v1/v2 预设、动态探针与 SHA-256 摘要检查
 ├── team.yaml                          # 独立的 OpenCollab Team YAML 示例
 ├── src/spec_repair_collab/
 │   ├── schemas.py                     # Diagnoser / Reviewer 结构化 JSON Schema 契约
-│   ├── prompts.py                     # 各角色提示词模板（同时保留 v1 / v2 变体以支持单因素复现）
+│   ├── prompts.py                     # 各角色提示词模板（同时保留 v1 / v2 变体以支持配置对照）
 │   ├── metrics.py                     # Token 成本估算器 + OpenCollab JSONL Trace 审计器
 │   └── benchmarks.py                  # 基准任务加载、独立 Git 沙箱物化、Visible + Held-out 双套评测
 ├── benchmarks/                        # 13 个自建 Python 修复基准任务
@@ -55,7 +55,7 @@ spec-repair-collab/
 │   ├── 09_symptom_auth_session/ .. 11_symptom_config_loader/   # 3 个模拟症状型 Issue（不变量隐含于仓库文档）
 │   └── 12_url_ssrf_validator/ .. 13_csv_formula_exporter/      # 2 个低规格提示安全边界加固任务（SSRF / CSV 注入）
 ├── scripts/
-│   ├── run_eval.py                    # 统一并发评测驱动（支持 v1/v2 预设、单因素开关与 --save-artifacts-dir）
+│   ├── run_eval.py                    # 统一并发评测驱动（支持 v1/v2 预设、配置开关与 --save-artifacts-dir）
 │   ├── run_single_factor_ablation.py  # v1 -> v2 四组逐级配置对照脚本（成功评测时归档 trace 与 patch）
 │   ├── analyze_results.py             # 自动汇总均值±标准差 Markdown 报告
 │   ├── merge_and_summarize.py         # 实验批次整合与消融统计脚本
@@ -163,22 +163,22 @@ python scripts/live_weave_before_after.py --repeats 3
 
 \* 平均值只计算完成评测的运行。`A0_v1_repro` 在任务 10 第 2 次隐藏测试时发生 `TimeoutError`，没有得分和 trace 归档；不能将它当作测试未通过。其余 23 次完成运行的 `readonly_integrity_ok` 均为 `true`，但该字段只覆盖摘要函数检查的文件范围，不能证明任意 Python 代码无法改动工作区。当前数据不能分别估计总预算、Coder 份额或探针本身的独立效果。
 
-#### 从归档 Trace 中发现的两条关键事实（而非仅看汇总通过率）
+#### 归档 Trace 核查发现
 直接检查 `results/traces/ablation_v1_to_v2/*/workflow_output.json` 暴露了两条仅看汇总表容易忽略的现象：
 1. **证实了预算截断机制**：在多个样本中（例如 [`11_symptom_config_loader__A2_budget_plus_doc__r2/workflow_output.json`](results/traces/ablation_v1_to_v2/11_symptom_config_loader__A2_budget_plus_doc__r2/workflow_output.json)），`coder` 确实在步数未满时被 OpenCollab 保守输入预留机制中止：`status="stopped"`，`reason="budget exhausted before model call: conservative input reservation requires 23964 of 18762 remaining tokens, leaving no output headroom"`。
-2. **评审结论缺失及后续修复**：检查这 23 份旧运行的 `workflow_output.json`，`review` 均为 `null`；当时版本的 `_approved()` 在可见测试通过时仍会放行。`A3` 的 6 份 trace 中，只有 4 份记录了 `python_probe` 的实际调用。这些旧数据不能证明每次都完成了独立对抗评审，也不能把 `A3` 的 6/6 与 `A2` 的 4/6 归因于探针。当前代码已改为只接受明确的 `APPROVE`，并有离线回归测试；**修改后尚无新的在线评测结果**，本节通过率仅对应修改前的工作流。
+2. **评审结论缺失及后续修复**：检查这 23 份旧运行的 `workflow_output.json`，`review` 均为 `null`；当时版本的 `_approved()` 在可见测试通过时仍会放行。`A3` 的 6 份 trace 中，只有 4 份记录了 `python_probe` 的实际调用。这些旧数据不能证明每次都完成了独立对抗评审，也不能把 `A3` 的 6/6 与 `A2` 的 4/6 归因于探针。当前代码已改为只接受明确的 `APPROVE`，并有离线回归测试；修改后的在线结果单列于 4.2.1 节，本表通过率仅对应修改前的工作流。
 
-### 4.2.1 修复空评审放行后的在线复测（3 任务，全量归档）
+### 4.2.1 修复空评审放行与评审预算后的在线复测（3 任务，全量归档）
 
-修复 `_approved()` 拒绝 `review is None` 并为 `python_probe` 增加单轮 2 次配额限制后，在 `deepseek-chat`（`budget=200000`）上对 3 个代表性任务进行了在线复测（原始记录见 [`results/post_fix_review_verification.json`](results/post_fix_review_verification.json)，完整 trace 归档于 [`results/traces/post_fix_review_verification/`](results/traces/post_fix_review_verification/)）：
+在修复 `_approved()` 拒绝 `review is None` 的基础上，我们进一步精简了 Reviewer 提示词（不再重复注入完整诊断全文）、改为每轮评审独立创建 `python_probe` 实例（真正做到**每轮最多 2 次探针配额**），并将 `v2` 的 `reviewer_share` 提高至 `0.85`。随后在 `deepseek-chat`（`budget=260000`）上对 3 个代表性任务各运行 1 次（原始记录见 [`results/post_fix_review_verification.json`](results/post_fix_review_verification.json)，完整 trace 归档于 [`results/traces/post_fix_review_verification/`](results/traces/post_fix_review_verification/)）：
 
 | 任务 | Visible / Held-out | `review_verdict` | `delivery_ok` | `readonly_integrity_ok` | Tokens |
 | --- | --- | --- | --- | --- | ---: |
-| `01_interval_scheduler` | True / True (4/4) | **`APPROVE`** | **`True`** | `True` | 117,183 |
-| `10_symptom_order_book` | True / True (3/3) | `null` | **`False`**（空评审已拦截） | `True` | 187,850 |
-| `11_symptom_config_loader` | True / True (3/3) | `null` | **`False`**（空评审已拦截） | `True` | 191,361 |
+| `01_interval_scheduler` | True / True (4/4) | **`APPROVE`** | **`True`** | `True` | 69,145 |
+| `10_symptom_order_book` | True / True (3/3) | **`APPROVE`** | **`True`** | `True` | 188,822 |
+| `11_symptom_config_loader` | True / True (3/3) | **`APPROVE`** | **`True`** | `True` | 176,531 |
 
-复测表明：在 `01_interval_scheduler` 上，评审角色能够完成探测并给出明确的 `APPROVE` 与 `delivery_ok=True`；而在较大多文件任务（`10`、`11`）上，当评审角色未能在预算内提交 `structured_output` 时，修复后的门禁已按预期将 `delivery_ok` 置为 `False` 而不再静默放行。
+复测表明：这 3 个任务（含 2 个多文件症状型任务）均在预算内完成了评审并输出明确的 `APPROVE`，`delivery_ok` 均为 `True`（3/3），且工作区前后 SHA-256 摘要校验均为 `True`。说明：该复测为 3 任务 × 1 次重复的定向验证，不能直接等同于对全部 13 个任务重跑 39 次的统计结论；评测 JSON 的 `status="completed"` 与 `adherent=true` 仍不能代替 `workflow_output.json` 中的 `delivery_ok`。
 
 ### 4.3 与 `Single2` 的比较
 本次实验观察到以下成本与效果权衡：

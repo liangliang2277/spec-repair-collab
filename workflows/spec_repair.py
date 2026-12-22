@@ -288,8 +288,8 @@ PRESET_CONFIGS: dict[str, dict[str, Any]] = {
     "v2": {
         "diagnoser_share": 0.20,
         "coder_share": 0.55,
-        "reviewer_share": 0.65,
-        "repair_reviewer_share": 0.65,
+        "reviewer_share": 0.85,
+        "repair_reviewer_share": 0.85,
         "direct_doc_read": True,
         "enable_probe": True,
     },
@@ -327,11 +327,13 @@ async def spec_repair(ctx: WorkflowContext, args: dict[str, Any]) -> dict[str, A
     headless = not allow_unisolated_shell
 
     readonly_tools = list(builtin_tools("file_read", "grep", "git_diff", headless=headless))
-    reviewer_tools = (
-        [*readonly_tools, _ReadOnlyPythonProbe(headless=headless)]
-        if enable_probe
-        else list(readonly_tools)
-    )
+
+    def _make_reviewer_tools() -> list[Any]:
+        return (
+            [*readonly_tools, _ReadOnlyPythonProbe(headless=headless, max_calls=2)]
+            if enable_probe
+            else list(readonly_tools)
+        )
     coder_tools = list(
         evidence_tools(
             "file_read",
@@ -437,7 +439,7 @@ async def spec_repair(ctx: WorkflowContext, args: dict[str, Any]) -> dict[str, A
             enable_probe=enable_probe,
         ),
         schema=REVIEW_SCHEMA,
-        tools=reviewer_tools,
+        tools=_make_reviewer_tools(),
         label="reviewer",
         budget=_share_budget(ctx, reviewer_share),
     )
@@ -501,7 +503,7 @@ async def spec_repair(ctx: WorkflowContext, args: dict[str, Any]) -> dict[str, A
                 enable_probe=enable_probe,
             ),
             schema=REVIEW_SCHEMA,
-            tools=reviewer_tools,
+            tools=_make_reviewer_tools(),
             label=f"reviewer-{repair_rounds_run}",
             budget=_share_budget(ctx, repair_rev_share),
         )

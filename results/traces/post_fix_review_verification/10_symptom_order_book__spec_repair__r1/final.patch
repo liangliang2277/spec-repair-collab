@@ -1,91 +1,121 @@
 diff --git a/orderbook/book.py b/orderbook/book.py
-index 66e3017..75461d7 100755
+index 66e3017..e91a6e6 100755
 --- a/orderbook/book.py
 +++ b/orderbook/book.py
-@@ -4,6 +4,14 @@ from __future__ import annotations
- 
- from .models import Order, Trade
- 
-+VALID_SIDES = ("BUY", "SELL")
-+VALID_TIME_IN_FORCE = ("GTC", "IOC", "FOK")
-+
-+
-+def _is_positive_int(value: object) -> bool:
-+    """True for strictly positive ints (``bool`` is rejected despite subclassing ``int``)."""
-+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
-+
- 
- class OrderBook:
-     def __init__(self) -> None:
-@@ -12,50 +20,104 @@ class OrderBook:
+@@ -12,57 +12,131 @@ class OrderBook:
          self._seen_ids: set[str] = set()
          self._seq = 0
  
-+    # ------------------------------------------------------------------ helpers
++    # ------------------------------------------------------------------
++    # Validation
++    # ------------------------------------------------------------------
 +    def _validate(self, order: Order) -> None:
-+        """Reject malformed or duplicate orders before any state is touched."""
++        """Reject malformed orders before any state is touched."""
++        order.validate()
 +        if order.order_id in self._seen_ids:
 +            raise ValueError(f"duplicate order_id: {order.order_id!r}")
-+        if order.side not in VALID_SIDES:
-+            raise ValueError(f"invalid side: {order.side!r}")
-+        if not _is_positive_int(order.price_ticks):
-+            raise ValueError(f"price_ticks must be a positive int: {order.price_ticks!r}")
-+        if not _is_positive_int(order.qty):
-+            raise ValueError(f"qty must be a positive int: {order.qty!r}")
-+        if order.time_in_force not in VALID_TIME_IN_FORCE:
-+            raise ValueError(f"invalid time_in_force: {order.time_in_force!r}")
 +
-+    def _sort_asks(self) -> None:
-+        """Lowest price first, ties broken by earliest arrival (FIFO)."""
-+        self.asks.sort(key=lambda o: (o.price_ticks, o.seq))
++    # ------------------------------------------------------------------
++    # Book helpers
++    # ------------------------------------------------------------------
++    def _resting_side(self, side: str) -> list[Order]:
++        """The book list holding resting orders that ``side`` would match."""
++        return self.asks if side == "BUY" else self.bids
 +
-+    def _sort_bids(self) -> None:
-+        """Highest price first, ties broken by earliest arrival (FIFO)."""
-+        self.bids.sort(key=lambda o: (-o.price_ticks, o.seq))
++    def _own_side(self, side: str) -> list[Order]:
++        """The book list a resting remainder of ``side`` belongs to."""
++        return self.bids if side == "BUY" else self.asks
 +
-+    def _crosses(self, order: Order, maker: Order) -> bool:
-+        if order.side == "BUY":
-+            return maker.price_ticks <= order.price_ticks
-+        return maker.price_ticks >= order.price_ticks
++    @staticmethod
++    def _sort_key(side: str):
++        # BUY matches asks: lowest price first, FIFO on ties.
++        # SELL matches bids: highest price first, FIFO on ties.
++        if side == "BUY":
++            return lambda o: (o.price_ticks, o.seq)
++        return lambda o: (-o.price_ticks, o.seq)
 +
-+    def _fok_fillable(self, order: Order, resting: list[Order]) -> bool:
-+        """Read-only feasibility check: can ``order.qty`` be filled right now?
++    def _sort_book(self, side: str) -> None:
++        self._resting_side(side).sort(key=self._sort_key(side))
 +
-+        Same-account resting orders are excluded from the available quantity and
-+        are NOT cancelled here, so an aborted FOK leaves the book untouched.
++    @staticmethod
++    def _crosses(side: str, maker: Order, taker: Order) -> bool:
++        if side == "BUY":
++            return maker.price_ticks <= taker.price_ticks
++        return maker.price_ticks >= taker.price_ticks
++
++    def cancel_resting(self, order: Order) -> Order:
++        """Remove a resting order from the book and return it."""
++        for book in (self.bids, self.asks):
++            for idx, resting in enumerate(book):
++                if resting is order:
++                    book.pop(idx)
++                    return resting
++        return order
++
++    # ------------------------------------------------------------------
++    # Matching
++    # ------------------------------------------------------------------
++    def _fillable_qty(self, order: Order) -> int:
++        """Read-only simulation of how much of ``order`` could fill now.
++
++        Same-account resting orders are skipped (they are not eligible
++        liquidity) and, crucially, are NOT cancelled by this scan.
 +        """
 +        available = 0
-+        for maker in resting:
-+            if not self._crosses(order, maker):
-+                break  # resting is in price-time priority order
-+            if maker.account_id == order.account_id:
-+                continue  # self-trade: cannot contribute to the fill
-+            available += maker.qty
++        for maker in self._resting_side(order.side):
 +            if available >= order.qty:
-+                return True
-+        return False
++                break
++            if not self._crosses(order.side, maker, order):
++                break
++            if maker.account_id == order.account_id:
++                continue
++            available += maker.qty
++        return available
 +
-+    # ------------------------------------------------------------------- public
++    def _match(self, order: Order) -> list[Trade]:
++        """Match ``order`` against eligible resting liquidity in price-time order."""
++        trades: list[Trade] = []
++        book = self._resting_side(order.side)
++
++        while order.qty > 0 and book:
++            maker = book[0]
++            if not self._crosses(order.side, maker, order):
++                break
++            if maker.account_id == order.account_id:
++                # Self-trade prevention: cancel the resting order, no trade.
++                self.cancel_resting(maker)
++                continue
++
++            fill = min(order.qty, maker.qty)
++            trades.append(
++                Trade(
++                    maker_order_id=maker.order_id,
++                    taker_order_id=order.order_id,
++                    price_ticks=maker.price_ticks,
++                    qty=fill,
++                )
++            )
++            order.qty -= fill
++            maker.qty -= fill
++            if maker.qty == 0:
++                book.pop(0)
++
++        return trades
++
      def submit(self, order: Order) -> list[Trade]:
++        # Validation happens first so rejected orders leave no trace.
 +        self._validate(order)
 +
-+        # FOK atomicity: abort before any mutation if the full qty is not fillable.
-+        if order.time_in_force == "FOK":
-+            resting = self.asks if order.side == "BUY" else self.bids
-+            if order.side == "BUY":
-+                self._sort_asks()
-+            else:
-+                self._sort_bids()
-+            if not self._fok_fillable(order, resting):
-+                return []
++        if order.time_in_force == "FOK" and self._fillable_qty(order) < order.qty:
++            # All-or-nothing: abort with the book 100% unchanged.
++            return []
 +
          self._seq += 1
          order.seq = self._seq
          self._seen_ids.add(order.order_id)
 -        trades: list[Trade] = []
  
-+        trades: list[Trade] = []
-         if order.side == "BUY":
+-        if order.side == "BUY":
 -            self.asks.sort(key=lambda o: o.price_ticks)
 -            while order.qty > 0 and self.asks and self.asks[0].price_ticks <= order.price_ticks:
 -                maker = self.asks[0]
@@ -104,9 +134,7 @@ index 66e3017..75461d7 100755
 -                    self.asks.pop(0)
 -            if order.qty > 0 and order.time_in_force == "GTC":
 -                self.bids.append(order)
-+            self._sort_asks()
-+            resting, own_book = self.asks, self.bids
-         else:
+-        else:
 -            self.bids.sort(key=lambda o: -o.price_ticks)
 -            while order.qty > 0 and self.bids and self.bids[0].price_ticks >= order.price_ticks:
 -                maker = self.bids[0]
@@ -118,43 +146,69 @@ index 66e3017..75461d7 100755
 -                        price_ticks=order.price_ticks,
 -                        qty=fill,
 -                    )
-+            self._sort_bids()
-+            resting, own_book = self.bids, self.asks
-+
-+        while order.qty > 0 and resting and self._crosses(order, resting[0]):
-+            maker = resting[0]
-+            if maker.account_id == order.account_id:
-+                # Self-trade prevention (cancel_resting): no trade, cancel the
-+                # resting order and keep matching against the next eligible one.
-+                resting.pop(0)
-+                continue
-+            fill = min(order.qty, maker.qty)
-+            trades.append(
-+                Trade(
-+                    maker_order_id=maker.order_id,
-+                    taker_order_id=order.order_id,
-+                    price_ticks=maker.price_ticks,  # maker pricing
-+                    qty=fill,
-                 )
+-                )
 -                order.qty -= fill
 -                maker.qty -= fill
 -                if maker.qty == 0:
 -                    self.bids.pop(0)
 -            if order.qty > 0 and order.time_in_force == "GTC":
 -                self.asks.append(order)
-+            )
-+            order.qty -= fill
-+            maker.qty -= fill
-+            if maker.qty == 0:
-+                resting.pop(0)
++        self._sort_book(order.side)
++        trades = self._match(order)
 +
-+        # GTC rests the remainder; IOC/FOK remainders are cancelled.
 +        if order.qty > 0 and order.time_in_force == "GTC":
-+            own_book.append(order)
-+            if order.side == "BUY":
-+                self._sort_bids()
-+            else:
-+                self._sort_asks()
++            own = self._own_side(order.side)
++            own.append(order)
++            own.sort(key=self._sort_key(order.side))
  
          return trades
  
++    # ------------------------------------------------------------------
++    # Cancellation
++    # ------------------------------------------------------------------
+     def cancel_order(self, order_id: str) -> bool:
+         for book in (self.bids, self.asks):
+-            for idx, o in enumerate(book):
+-                if o.order_id == order_id:
++            for idx, resting in enumerate(book):
++                if resting.order_id == order_id:
+                     book.pop(idx)
+                     return True
+         return False
+diff --git a/orderbook/models.py b/orderbook/models.py
+index c50afb6..479b224 100755
+--- a/orderbook/models.py
++++ b/orderbook/models.py
+@@ -4,6 +4,14 @@ from __future__ import annotations
+ 
+ from dataclasses import dataclass
+ 
++VALID_SIDES = ("BUY", "SELL")
++VALID_TIME_IN_FORCE = ("GTC", "IOC", "FOK")
++
++
++def _is_positive_int(value: object) -> bool:
++    """True for strictly positive ints (bools are rejected)."""
++    return isinstance(value, int) and not isinstance(value, bool) and value > 0
++
+ 
+ @dataclass
+ class Order:
+@@ -15,6 +23,17 @@ class Order:
+     time_in_force: str = "GTC"
+     seq: int = 0
+ 
++    def validate(self) -> None:
++        """Raise ``ValueError`` if this order is malformed (see SPEC.md §1)."""
++        if self.side not in VALID_SIDES:
++            raise ValueError(f"invalid side: {self.side!r}")
++        if not _is_positive_int(self.price_ticks):
++            raise ValueError(f"price_ticks must be a positive int: {self.price_ticks!r}")
++        if not _is_positive_int(self.qty):
++            raise ValueError(f"qty must be a positive int: {self.qty!r}")
++        if self.time_in_force not in VALID_TIME_IN_FORCE:
++            raise ValueError(f"invalid time_in_force: {self.time_in_force!r}")
++
+ 
+ @dataclass(frozen=True)
+ class Trade:
