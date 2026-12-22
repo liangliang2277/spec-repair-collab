@@ -1,0 +1,41 @@
+diff --git a/scheduler.py b/scheduler.py
+index dda2f94..127b09c 100755
+--- a/scheduler.py
++++ b/scheduler.py
+@@ -6,13 +6,18 @@ Interval = tuple[int, int]
+ 
+ 
+ def merge_intervals(intervals: list[Interval]) -> list[Interval]:
+-    if not intervals:
++    """Merge overlapping or directly adjacent half-open intervals.
++
++    Empty/inverted intervals (``start >= end``) are ignored. The caller's
++    list is never mutated.
++    """
++    items = sorted((start, end) for start, end in intervals if start < end)
++    if not items:
+         return []
+-    intervals.sort()
+-    merged: list[Interval] = [intervals[0]]
+-    for start, end in intervals[1:]:
++    merged: list[Interval] = [items[0]]
++    for start, end in items[1:]:
+         prev_start, prev_end = merged[-1]
+-        if start < prev_end:
++        if start <= prev_end:
+             merged[-1] = (prev_start, max(prev_end, end))
+         else:
+             merged.append((start, end))
+@@ -43,6 +48,11 @@ def find_free_slots(
+     window: Interval,
+     min_duration: int,
+ ) -> list[Interval]:
++    """Return free sub-intervals of ``window`` of length >= ``min_duration``."""
+     w_start, w_end = window
++    if min_duration <= 0:
++        raise ValueError("min_duration must be positive")
++    if w_start >= w_end:
++        raise ValueError("window must satisfy w_start < w_end")
+     free = subtract_intervals([(w_start, w_end)], busy)
+-    return [(s, e) for s, e in free if (e - s) > min_duration]
++    return [(s, e) for s, e in free if (e - s) >= min_duration]

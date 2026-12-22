@@ -168,6 +168,18 @@ python scripts/live_weave_before_after.py --repeats 3
 1. **证实了预算截断机制**：在多个样本中（例如 [`11_symptom_config_loader__A2_budget_plus_doc__r2/workflow_output.json`](results/traces/ablation_v1_to_v2/11_symptom_config_loader__A2_budget_plus_doc__r2/workflow_output.json)），`coder` 确实在步数未满时被 OpenCollab 保守输入预留机制中止：`status="stopped"`，`reason="budget exhausted before model call: conservative input reservation requires 23964 of 18762 remaining tokens, leaving no output headroom"`。
 2. **评审结论缺失及后续修复**：检查这 23 份旧运行的 `workflow_output.json`，`review` 均为 `null`；当时版本的 `_approved()` 在可见测试通过时仍会放行。`A3` 的 6 份 trace 中，只有 4 份记录了 `python_probe` 的实际调用。这些旧数据不能证明每次都完成了独立对抗评审，也不能把 `A3` 的 6/6 与 `A2` 的 4/6 归因于探针。当前代码已改为只接受明确的 `APPROVE`，并有离线回归测试；**修改后尚无新的在线评测结果**，本节通过率仅对应修改前的工作流。
 
+### 4.2.1 修复空评审放行后的在线复测（3 任务，全量归档）
+
+修复 `_approved()` 拒绝 `review is None` 并为 `python_probe` 增加单轮 2 次配额限制后，在 `deepseek-chat`（`budget=200000`）上对 3 个代表性任务进行了在线复测（原始记录见 [`results/post_fix_review_verification.json`](results/post_fix_review_verification.json)，完整 trace 归档于 [`results/traces/post_fix_review_verification/`](results/traces/post_fix_review_verification/)）：
+
+| 任务 | Visible / Held-out | `review_verdict` | `delivery_ok` | `readonly_integrity_ok` | Tokens |
+| --- | --- | --- | --- | --- | ---: |
+| `01_interval_scheduler` | True / True (4/4) | **`APPROVE`** | **`True`** | `True` | 117,183 |
+| `10_symptom_order_book` | True / True (3/3) | `null` | **`False`**（空评审已拦截） | `True` | 187,850 |
+| `11_symptom_config_loader` | True / True (3/3) | `null` | **`False`**（空评审已拦截） | `True` | 191,361 |
+
+复测表明：在 `01_interval_scheduler` 上，评审角色能够完成探测并给出明确的 `APPROVE` 与 `delivery_ok=True`；而在较大多文件任务（`10`、`11`）上，当评审角色未能在预算内提交 `structured_output` 时，修复后的门禁已按预期将 `delivery_ok` 置为 `False` 而不再静默放行。
+
 ### 4.3 与 `Single2` 的比较
 本次实验观察到以下成本与效果权衡：
 - 在 13 个自建任务上，`simple_oneshot` 通过 36/39，`spec_repair` 通过 39/39；样本量及任务来源不足以证明更广泛场景的优势。

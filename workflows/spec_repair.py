@@ -181,8 +181,10 @@ class _ReadOnlyPythonProbe:
     default_timeout = 25.0
     disable_outer_timeout = False
 
-    def __init__(self, *, headless: bool = False) -> None:
+    def __init__(self, *, headless: bool = False, max_calls: int = 2) -> None:
         self._bash = builtin_tools("bash", headless=headless)[0]
+        self._max_calls = max_calls
+        self._calls = 0
 
     def to_openai_schema(self) -> dict[str, Any]:
         return {
@@ -195,6 +197,12 @@ class _ReadOnlyPythonProbe:
         }
 
     async def execute_with_runtime(self, params: dict[str, Any], runtime: Any) -> str:
+        if self._calls >= self._max_calls:
+            return (
+                f"Probe quota ({self._max_calls}) reached for this review turn. "
+                "Call `structured_output` now with your APPROVE or REQUEST_CHANGES verdict."
+            )
+        self._calls += 1
         code = str(params.get("code") or "")
         encoded_code = base64.b64encode(code.encode("utf-8")).decode("ascii")
         encoded_child = base64.b64encode(_EPHEMERAL_PROBE_CHILD.encode("utf-8")).decode("ascii")
@@ -279,9 +287,9 @@ PRESET_CONFIGS: dict[str, dict[str, Any]] = {
     # Current v2 configuration
     "v2": {
         "diagnoser_share": 0.20,
-        "coder_share": 0.65,
-        "reviewer_share": 0.35,
-        "repair_reviewer_share": 0.45,
+        "coder_share": 0.55,
+        "reviewer_share": 0.65,
+        "repair_reviewer_share": 0.65,
         "direct_doc_read": True,
         "enable_probe": True,
     },

@@ -1,0 +1,75 @@
+{
+  "runs": [
+    {
+      "task_id": "01_interval_scheduler",
+      "mode": "spec_repair",
+      "repeat_idx": 1,
+      "model": "deepseek-chat",
+      "visible_passed": true,
+      "heldout_passed": true,
+      "heldout_pass_count": 4,
+      "heldout_total_count": 4,
+      "elapsed_seconds": 56.659,
+      "total_tokens": 117183,
+      "estimated_cost_usd": 0.055955,
+      "repair_rounds": 0,
+      "adherent": true,
+      "roles_participated": [
+        "coder",
+        "diagnoser",
+        "reviewer"
+      ],
+      "status": "completed",
+      "stop_reason": null,
+      "error": null
+    },
+    {
+      "task_id": "10_symptom_order_book",
+      "mode": "spec_repair",
+      "repeat_idx": 1,
+      "model": "deepseek-chat",
+      "visible_passed": true,
+      "heldout_passed": true,
+      "heldout_pass_count": 3,
+      "heldout_total_count": 3,
+      "elapsed_seconds": 71.811,
+      "total_tokens": 187850,
+      "estimated_cost_usd": 0.089698,
+      "repair_rounds": 2,
+      "adherent": true,
+      "roles_participated": [
+        "coder",
+        "diagnoser",
+        "repair",
+        "reviewer"
+      ],
+      "status": "completed",
+      "stop_reason": null,
+      "error": null
+    },
+    {
+      "task_id": "11_symptom_config_loader",
+      "mode": "spec_repair",
+      "repeat_idx": 1,
+      "model": "deepseek-chat",
+      "visible_passed": true,
+      "heldout_passed": true,
+      "heldout_pass_count": 3,
+      "heldout_total_count": 3,
+      "elapsed_seconds": 74.273,
+      "total_tokens": 191361,
+      "estimated_cost_usd": 0.091375,
+      "repair_rounds": 2,
+      "adherent": true,
+      "roles_participated": [
+        "coder",
+        "diagnoser",
+        "repair",
+        "reviewer"
+      ],
+      "status": "completed",
+      "stop_reason": null,
+      "error": null
+    }
+  ]
+}
